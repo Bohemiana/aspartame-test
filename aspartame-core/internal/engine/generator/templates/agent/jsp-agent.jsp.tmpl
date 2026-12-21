@@ -1,0 +1,535 @@
+<%@ page contentType="application/octet-stream" pageEncoding="ISO-8859-1" language="java" import="java.io.*,java.net.*,java.util.*,java.util.concurrent.*,java.util.concurrent.atomic.*,java.security.*,javax.crypto.*,javax.crypto.spec.*" %><%!
+/*
+ * Aspartame Agent Protocol v2 (AAP/2) -- stateful full-duplex tunnel, JVM backend.
+ *
+ * Framing, inside the AES-128-CBC + HMAC-SHA256 envelope:
+ *   request : [1B op][4B cid big-endian][body...]
+ *   response: [1B op][4B cid big-endian][1B status][body...]
+ *   status  : 0=ok 1=eof 2=timeout 3=error
+ *
+ * A channel owns a live java.net.Socket plus a daemon pump thread that pushes
+ * everything the peer sends into a queue.  The queue outlives the request, so
+ * RECV / RECV_MULTI can long-poll for a reply that only arrives *after* the
+ * write request already returned.  That persistence is what makes interactive
+ * request-coupled protocols (SSH, MySQL, RDP) work over a stateless transport.
+ *
+ * Packet economy: opcode 'X' fuses "write these bytes" and "read whatever the
+ * peer sends back" into a single HTTP round trip, halving the exchange count of
+ * a request/response protocol versus a separate SEND then RECV.  Opcode 'M'
+ * long-polls many channels in one request, so N concurrent channels cost about
+ * one request per cycle instead of N.
+ */
+static final int MAXCH = 64;
+/**
+ * Per-channel backpressure threshold.
+ *
+ * <p>The ceiling this imposes on the agent JVM is <b>MAXCH * QMAX</b>, and every
+ * one of those bytes is live heap: 32MB per channel meant a theoretical 2GB
+ * across 64 channels, which is enough to push a default-heap Tomcat into GC
+ * thrash -- it then accepts TCP connections but never answers a request, which
+ * looks exactly like "the client cannot connect".
+ *
+ * <p>8MB keeps the worst case near 512MB while still absorbing a large burst.
+ * Reaching the limit is not a failure: the pump thread stops reading, TCP
+ * backpressure throttles the peer, and the queue drains again once the client
+ * catches up. Lowering this costs throughput on fat links, never correctness.
+ */
+/**
+ * Per-channel buffering allowance. Generous on purpose: see QMEM_MAX.
+ */
+/**
+ * Backpressure threshold for the agent AS A WHOLE, across every channel.
+ *
+ * <p>This is deliberately global rather than per-channel. A per-channel cap
+ * backpressures the peer as soon as ONE channel is slow, which fills that
+ * server's own socket send buffer and blocks its writes — i.e. the proxy can
+ * stall the very site it is proxying. (A previous revision used a per-channel
+ * 8MB cap and did exactly that.) Blocking only when the entire agent is out of
+ * room keeps ordinary traffic completely invisible to the target: a single
+ * busy channel buffers up to QMAX and the target never feels it.
+ *
+ * <p>The remaining bound on heap is this single number, not MAXCH * QMAX, so
+ * it can be tuned without a combinatorial memory blow-up.
+ */
+static final long QMEM_MAX = 64L * 1024L * 1024L;
+/** Live payload bytes queued across all channels. */
+static final AtomicLong QMEM = new AtomicLong(0);
+/**
+ * Max bytes one OP_M round trip will carry for a single channel.
+ *
+ * <p>Every byte still costs one HTTP request, so this ceiling has to sit well
+ * above the pump block size -- otherwise a fast peer gets throttled to
+ * {@code blocksize / RTT} (~150KB/s at 100ms RTT) no matter how much data is
+ * already sitting in the queue.
+ */
+static final int DRAINMAX = 262144;
+    /**
+     * Per-channel ceiling used <em>only</em> when a channel already has a real
+     * backlog — see {@link #drainBudget}.
+     *
+     * <p>Every byte still costs one HTTP request, so peak throughput is
+     * {@code bytesPerRoundTrip / RTT}. With a flat 256KB cap that pins a transfer
+     * at {@code 256KB / 5ms = 50MB/s} no matter how much is already queued — a
+     * 1GB file moves exactly as slowly as a 1MB one. Raising the cap
+     * unconditionally would be the wrong fix, though: a bigger cap also means a
+     * bigger reply to base64+AES inside the client's read deadline, and that
+     * failure mode is silent — the bytes are already dequeued, so a timeout
+     * discards them permanently and corrupts the proxied stream (see
+     * {@link #MREPLY_MAX}).
+     *
+     * <p>Scaling with the backlog gets both: latency-critical traffic never
+     * accumulates the backlog that unlocks the big ceiling, so it never pays the
+     * larger deadline.
+     */
+    static final int DRAINMAX_BULK = 1048576;
+    /**
+     * Queued bytes a channel must exceed before it counts as bulk.
+     *
+     * <p>Well above {@link #PUMPBUF} (64KB) so a channel that is actually being
+     * fed still qualifies, and far above the few-hundred-byte replies of
+     * interactive use, so normal traffic stays on the cheap path.
+     */
+    static final int DRAIN_BULK_THRESHOLD = 131072;
+    /**
+     * Drain budget for one channel in this round trip, sized from its real
+     * backlog ({@code buffered}, maintained by {@code offer()}/{@code poll0()}).
+     *
+     * <p>Two channels with the same {@link #DRAINMAX} can need very different
+     * budgets: one holding 2KB wants nothing more than 2KB, while one holding
+     * 2MB is limited purely by round-trip count. Reading the actual counter
+     * rather than guessing is what makes the ceiling adaptive, and it is read
+     * <em>before</em> taking the lock so the two cannot disagree.
+     */
+    static int drainBudget(Ch ch) {
+        return ch.buffered > DRAIN_BULK_THRESHOLD ? DRAINMAX_BULK : DRAINMAX;
+    }
+/** Pump read size, so bulk transfers are not chopped into 16KB queue entries. */
+static final int PUMPBUF = 65536;
+/**
+ * Total payload budget for ONE OP_M reply, across all channels.
+ *
+ * <p>DRAINMAX alone is a per-channel cap, so N busy channels could produce
+ * N*DRAINMAX in a single response (18 channels = 4.6MB). Base64 + AES over that
+ * takes longer than the client's read deadline (pollMs + margin), the client
+ * times out and discards the reply — and those bytes have already been dequeued
+ * from the agent's queues, so the loss is unrecoverable and silently corrupts
+ * the proxied TCP stream.
+ *
+ * <p>4MB gives the adaptive per-channel ceiling (DRAINMAX_BULK) room to actually
+ * be reached, while still bounding a reply so base64+AES fits inside the
+ * client's read deadline. Only channels whose queue already exceeded
+ * DRAIN_BULK_THRESHOLD get the big per-channel budget, so a reply only grows
+ * large when a bulk transfer is genuinely in progress. Channels not reached keep
+ * their data queued and are served by the next round, so this costs latency,
+ * never data.
+ */
+static final int MREPLY_MAX = 4 * 1024 * 1024;
+static final byte[] EOFM = new byte[0];
+static final Map CH = new ConcurrentHashMap();
+static final AtomicInteger SEQ = new AtomicInteger(1);
+
+static byte[] cut(byte[] a, int o, int n) {
+    if (o < 0) o = 0;
+    if (n < 0 || o + n > a.length) n = a.length - o;
+    byte[] r = new byte[n];
+    System.arraycopy(a, o, r, 0, n);
+    return r;
+}
+static int u16(byte[] a, int o) { return ((a[o] & 255) << 8) | (a[o + 1] & 255); }
+static int i32(byte[] a, int o) {
+    return ((a[o] & 255) << 24) | ((a[o + 1] & 255) << 16) | ((a[o + 2] & 255) << 8) | (a[o + 3] & 255);
+}
+static byte[] cat(byte[][] v) {
+    int n = 0;
+    for (int i = 0; i < v.length; i++) n += v[i].length;
+    byte[] r = new byte[n];
+    int p = 0;
+    for (int i = 0; i < v.length; i++) { System.arraycopy(v[i], 0, r, p, v[i].length); p += v[i].length; }
+    return r;
+}
+static int idx(byte[] a, byte v) {
+    for (int i = 0; i < a.length; i++) if (a[i] == v) return i;
+    return -1;
+}
+static byte[] msg(String s) {
+    try { return s.getBytes("ISO-8859-1"); } catch (Exception e) { return new byte[0]; }
+}
+// Java 6 基线：Base64 自实现，不依赖 java.util.Base64（Java 8）。
+static final String BC="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static String B64E(byte[] d) {
+    if (d == null) return "";
+    StringBuilder o = new StringBuilder(((d.length + 2) / 3) * 4);
+    for (int i = 0; i < d.length; i += 3) {
+        int b0 = d[i] & 255, b1 = i + 1 < d.length ? d[i + 1] & 255 : 0, b2 = i + 2 < d.length ? d[i + 2] & 255 : 0;
+        o.append(BC.charAt(b0 >> 2)).append(BC.charAt(((b0 & 3) << 4) | (b1 >> 4)))
+         .append(i + 1 < d.length ? BC.charAt(((b1 & 15) << 2) | (b2 >> 6)) : '=')
+         .append(i + 2 < d.length ? BC.charAt(b2 & 63) : '=');
+    }
+    return o.toString();
+}
+static byte[] B64B(byte[] d) throws java.io.IOException { return B64E(d).getBytes("ISO-8859-1"); }
+static byte[] B64D(String s) {
+    if (s == null || s.length() == 0) return new byte[0];
+    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(s.length() * 3 / 4 + 3);
+    int buf = 0, n = 0;
+    for (int i = 0; i < s.length(); i++) {
+        char ch = s.charAt(i);
+        if (ch == '=') break;
+        if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') continue;
+        int v = BC.indexOf(ch);
+        if (v < 0) throw new IllegalArgumentException("bad base64");
+        buf = (buf << 6) | v; n += 6;
+        if (n >= 8) { n -= 8; o.write((buf >> n) & 255); }
+    }
+    return o.toByteArray();
+}
+
+/** One tunnel channel: a live socket plus a background pump thread. */
+static final class Ch implements Runnable {
+    final Socket s;
+    final InputStream in;
+    final OutputStream out;
+    final LinkedBlockingQueue<byte[]> q = new LinkedBlockingQueue<byte[]>();
+    /**
+     * Serialises every dequeue of this channel.
+     *
+     * <p>Two request paths drain the same FIFO: the fused write ({@code X})
+     * and the multi-channel poll ({@code M}). A non-blocking {@code poll0}
+     * never waits, so holding this lock across a read cannot deadlock -- it
+     * only stops the two paths from taking bytes in the wrong order, which
+     * TCP peers report as "garbled on decryption" or a blank page.
+     */
+    final Object lock = new Object();
+    volatile boolean dead = false;
+    volatile long buffered = 0;
+
+    Ch(Socket sock) throws Exception {
+        s = sock;
+        s.setTcpNoDelay(true);
+        s.setKeepAlive(true);
+        in = s.getInputStream();
+        out = s.getOutputStream();
+        Thread t = new Thread(this, "aap-pump");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void run() {
+        byte[] b = new byte[PUMPBUF];
+        try {
+            while (true) {
+                int r = in.read(b);
+                if (r < 0) break;
+                byte[] d = new byte[r];
+                System.arraycopy(b, 0, d, 0, r);
+                // Throttle only when the whole agent is out of buffering room.
+                // A per-channel limit here would stop reading this peer's socket
+                // while it is merely slow to be consumed, filling the target
+                // server's own send buffer and stalling it -- the proxy must
+                // never be able to DoS the site it forwards for.
+                while (QMEM.get() > QMEM_MAX && !dead) Thread.sleep(20);
+                if (dead) break;
+                QMEM.addAndGet(r);
+                synchronized (this) { buffered += r; }
+                q.put(d);
+            }
+        } catch (Exception e) {
+            // fall through: signal EOF below
+        }
+        dead = true;
+        try { q.put(EOFM); } catch (Exception e) { }
+    }
+
+    void write(byte[] d) throws Exception { out.write(d); out.flush(); }
+
+    /** Poll for up to ms; returns queued bytes, EOFM at end of stream, or null on timeout. */
+    byte[] read(int ms) throws Exception { return q.poll(ms, TimeUnit.MILLISECONDS); }
+
+    /**
+     * Account for {@code n} bytes leaving this channel's queue.
+     *
+     * <p>Every dequeue path funnels through here so the global {@link #QMEM}
+     * gauge cannot drift; if it did, the pump would throttle forever (gauge
+     * stuck high) or never throttle at all (stuck low).
+     */
+    void charge(int n) {
+        synchronized (this) { buffered -= n; }
+        QMEM.addAndGet(-n);
+    }
+
+    /** Poll without waiting. Charges the byte accounting that read() skips. */
+    byte[] poll0() throws Exception {
+        byte[] d = q.poll();
+        if (d != null) charge(d.length);
+        return d;
+    }
+
+    void close() {
+        dead = true;
+        try { s.close(); } catch (Exception e) { }
+    }
+}
+%><%
+byte[] K = null, IV = null, HK = null;
+try {
+    K  = B64D("{{AES_KEY_B64}}");
+    IV = B64D("{{IV_B64}}");
+    HK = B64D("{{HMAC_KEY}}");
+} catch (Exception e) { response.setStatus(500); return; }
+
+byte[] raw = new byte[0];
+try {
+    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+    byte[] buf = new byte[8192];
+    int n;
+    while ((n = request.getInputStream().read(buf)) > 0) bo.write(buf, 0, n);
+    raw = bo.toByteArray();
+} catch (Exception e) { }
+if (raw.length == 0) { response.setStatus(400); return; }
+
+byte[] dec;
+try { dec = B64D(new String(raw, "ISO-8859-1")); } catch (Exception e) { response.setStatus(400); return; }
+if (dec.length < 32) { response.setStatus(400); return; }
+byte[] tag = cut(dec, dec.length - 32, 32);
+byte[] ct  = cut(dec, 0, dec.length - 32);
+byte[] plain;
+try {
+    javax.crypto.Cipher dc = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+    dc.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(K, "AES"),
+            new javax.crypto.spec.IvParameterSpec(IV));
+    plain = dc.doFinal(ct);
+} catch (Exception e) { response.setStatus(400); return; }
+javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+mac.init(new javax.crypto.spec.SecretKeySpec(HK, "HmacSHA256"));
+if (!java.security.MessageDigest.isEqual(mac.doFinal(plain), tag)) { response.setStatus(400); return; }
+
+if (plain.length < 5) { response.setStatus(400); return; }
+byte op = plain[0];
+int cid = i32(plain, 1);
+byte[] body = cut(plain, 5, plain.length - 5);
+int status = 0;
+byte[] rbody = new byte[0];
+
+if (op == 'H') {
+    // Capability handshake. The client uses this instead of guessing from the
+    // language, so a mixed deployment cannot silently pick the wrong model.
+    rbody = msg("AAP/2 stateful=1 maxch=" + MAXCH + " impl=jsp");
+} else if (op == 'O') {
+    int z = idx(body, (byte) 0);
+    if (z < 0) { status = 3; rbody = msg("bad target"); }
+    else if (CH.size() >= MAXCH) { status = 3; rbody = msg("channel cap"); }
+    else {
+        String t = new String(body, 0, z, "UTF-8");
+        int c = t.lastIndexOf(':');
+        if (c < 0) { status = 3; rbody = msg("bad target"); }
+        else {
+            String host = t.substring(0, c);
+            int port = 0;
+            try { port = Integer.parseInt(t.substring(c + 1).trim()); } catch (Exception e) { }
+            java.net.Socket sock = null;
+            try {
+                sock = new java.net.Socket();
+                sock.connect(new java.net.InetSocketAddress(host, port), 5000);
+                Ch ch = new Ch(sock);
+                int id = SEQ.incrementAndGet() & 0x7fffffff;
+                CH.put(id, ch);
+                cid = id;
+                if (z + 1 < body.length) ch.write(cut(body, z + 1, body.length - z - 1));
+                // Return the allocated id as 4 big-endian bytes. Without this the
+                // client received an empty payload, treated OPEN as failed, and
+                // every "channel N -> host:port" line in the log was a phantom
+                // that no socket backed.
+                rbody = new byte[]{
+                        (byte) (id >> 24), (byte) (id >> 16), (byte) (id >> 8), (byte) id };
+            } catch (Exception e) {
+                if (sock != null) { try { sock.close(); } catch (Exception e2) { } }
+                status = 3;
+                rbody = msg("connect: " + e.getMessage());
+            }
+        }
+    }
+} else if (op == 'S') {
+    // Bare write.  The client prefers this over 'X' because it cannot possibly
+    // touch the read queue, so it stays ordered against a concurrent 'M' poll.
+    // This branch was missing, which made every write answer status=3
+    // "unknown opcode" and killed the tunnel on its first packet.
+    Ch ch = (Ch) CH.get(cid);
+    if (ch == null) { status = 3; rbody = msg("no channel"); }
+    else {
+        try {
+            if (body.length > 0) ch.write(body);
+        } catch (Exception e) {
+            status = 3;
+            rbody = msg("io: " + e.getMessage());
+            CH.remove(cid);
+            ch.close();
+        }
+    }
+} else if (op == 'X') {
+    // Fused write+read: the packet-economy primitive.
+    //   body = [2B pollMs BE][payload to write]
+    Ch ch = (Ch) CH.get(cid);
+    if (ch == null) { status = 3; rbody = msg("no channel"); }
+    else {
+        int poll = body.length >= 2 ? u16(body, 0) : 500;
+        int off = body.length >= 2 ? 2 : 0;
+        try {
+            if (body.length > off) ch.write(cut(body, off, body.length - off));
+            // 0xffff means "write only, do not read".  Draining here would race
+            // the channel's concurrent multipoll and reorder the byte stream,
+            // and a 0 ms poll cannot express the intent because it still takes
+            // whatever is already queued.
+            if (poll == 0xffff) status = 2;
+            else {
+                // Hold the channel lock across the read, so a concurrent
+                // multipoll cannot take bytes that were queued ahead of these.
+                byte[] d;
+                synchronized (ch.lock) { d = ch.read(poll); }
+                if (d == null) status = 2;                 // nothing back yet, keep channel
+                else if (d == EOFM) { status = 1; CH.remove(cid); ch.close(); }
+                else { ch.charge(d.length); status = 0; rbody = d; }
+            }
+        } catch (Exception e) {
+            status = 3; rbody = msg("io: " + e.getMessage());
+            CH.remove(cid); ch.close();
+        }
+    }
+} else if (op == 'R') {
+    int poll = body.length >= 2 ? u16(body, 0) : 1000;
+    Ch ch = (Ch) CH.get(cid);
+    if (ch == null) { status = 1; }
+    else {
+        try {
+            byte[] dr;
+            synchronized (ch.lock) { dr = ch.read(poll); }
+            if (dr == null) status = 2;
+            else if (dr == EOFM) { status = 1; CH.remove(cid); ch.close(); }
+            else { ch.charge(dr.length); status = 0; rbody = dr; }
+        } catch (Exception e) { status = 3; rbody = msg("io: " + e.getMessage()); }
+    }
+} else if (op == 'M') {
+    // Multi-channel long poll.  body = [2B n][n * 4B cid][2B pollMs]
+    int n = body.length >= 2 ? u16(body, 0) : 0;
+    int p = 2;
+    int[] cids = new int[n];
+    for (int i = 0; i < n && p + 4 <= body.length; i++) { cids[i] = i32(body, p); p += 4; }
+    int poll = p + 2 <= body.length ? u16(body, p) : 500;
+    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+    int found = 0;
+    int replyBytes = 0;
+    long deadline = System.currentTimeMillis() + poll;
+    while (true) {
+        for (int i = 0; i < n; i++) {
+            // Budget exhausted: leave the remaining channels' bytes queued for
+            // the next round rather than overrunning the client's read deadline.
+            if (replyBytes >= MREPLY_MAX) break;
+            Ch ch = (Ch) CH.get(cids[i]);
+            if (ch == null) continue;
+            // Drain everything this channel has queued, up to the per-channel
+            // cap AND whatever is left of the reply budget. The pump thread
+            // fills the queue in 16KB blocks, so taking a single block capped a
+            // whole round trip at 16KB no matter how much data was waiting.
+            java.io.ByteArrayOutputStream cb = null;
+            int total = 0;
+            boolean eof = false;
+            // Same lock the fused write takes: exactly one of the two paths
+            // may dequeue this channel at a time.
+            synchronized (ch.lock) {
+                // Adaptive ceiling: a channel with a real backlog may take much
+                // more this round (bulk transfer); an idle or interactive one
+                // stays at DRAINMAX so its reply — and therefore the client's
+                // read deadline — stays small. See drainBudget().
+                int budget = drainBudget(ch);
+                while (total < budget && (replyBytes + total) < MREPLY_MAX) {
+                    byte[] d = null;
+                    try { d = ch.poll0(); } catch (Exception e) { break; }
+                    if (d == null) break;
+                    if (d == EOFM) { eof = true; break; }
+                    if (cb == null) cb = new java.io.ByteArrayOutputStream(Math.max(256, d.length));
+                    cb.write(d, 0, d.length);
+                    total += d.length;
+                }
+            }
+            if (eof) { CH.remove(cids[i]); ch.close(); }
+            if (!eof && total == 0) continue;
+            // No `buffered` update here: poll0() already charged it.
+            // Subtracting a second time drove the counter negative, so the
+            // backpressure gate in the pump thread never engaged and the
+            // queue grew until the JVM stalled -- the tunnel worked for a
+            // while and then every request timed out.
+            bo.write(new byte[]{
+                    (byte) (cids[i] >> 24), (byte) (cids[i] >> 16), (byte) (cids[i] >> 8), (byte) cids[i],
+                    (byte) (eof ? 1 : 0),
+                    (byte) (total >> 24), (byte) (total >> 16), (byte) (total >> 8), (byte) total });
+            if (total > 0) cb.writeTo(bo);
+            replyBytes += total;
+            found++;
+        }
+        // One reply carries every channel that became ready, so stop as soon
+        // as at least one did -- that is what collapses N polls into 1.
+        if (found > 0 || System.currentTimeMillis() >= deadline) break;
+        Thread.sleep(15);
+    }
+    // The enclosing scriptlet already has the JSP implicit `out` object, so this
+    // buffer must not reuse the name or Jasper reports a duplicate local.
+    java.io.ByteArrayOutputStream multiBuf = new java.io.ByteArrayOutputStream();
+    multiBuf.write(new byte[]{(byte) (found >> 8), (byte) found});
+    multiBuf.write(bo.toByteArray());
+    rbody = multiBuf.toByteArray();
+} else if (op == 'C') {
+    Ch ch = (Ch) CH.remove(cid);
+    if (ch != null) ch.close();
+} else if (op == 'U') {
+    int z = idx(body, (byte) 0);
+    if (z < 0) { status = 3; rbody = msg("bad path"); }
+    else {
+        String path = new String(body, 0, z, "UTF-8");
+        byte[] data = cut(body, z + 1, body.length - z - 1);
+        try {
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(path);
+            try { fo.write(data); } finally { fo.close(); }
+            rbody = msg("OK:" + data.length);
+        } catch (Exception e) { status = 3; rbody = msg("write failed"); }
+    }
+} else {
+    status = 3;
+    rbody = msg("unknown opcode");
+}
+byte[] respPlain = cat(new byte[][]{
+        new byte[]{op},
+        new byte[]{(byte) (cid >> 24), (byte) (cid >> 16), (byte) (cid >> 8), (byte) cid},
+        new byte[]{(byte) status},
+        rbody });
+byte[] ni = new byte[16];
+new java.security.SecureRandom().nextBytes(ni);
+javax.crypto.Cipher ec = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+ec.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(K, "AES"),
+        new javax.crypto.spec.IvParameterSpec(ni));
+byte[] enc2 = ec.doFinal(respPlain);
+mac.init(new javax.crypto.spec.SecretKeySpec(HK, "HmacSHA256"));
+byte[] tg2 = mac.doFinal(respPlain);
+byte[] envOut = B64B(cat(new byte[][]{ni, enc2, tg2}));
+response.setContentType("application/octet-stream");
+// The JSP writer holds its own buffer. Mixing it with the servlet output
+// stream makes Tomcat frame the reply as chunked and then truncate it, which
+// the client sees as "Premature EOF". Declaring the exact length and flushing
+// the writer first keeps the response framing intact.
+byte[] outputBody = envOut;
+String acceptEncoding = request.getHeader("Accept-Encoding");
+if (op == 'M' && envOut.length >= 512 && acceptEncoding != null &&
+        acceptEncoding.toLowerCase().indexOf("gzip") >= 0) {
+    java.io.ByteArrayOutputStream zb = new java.io.ByteArrayOutputStream(envOut.length);
+    java.util.zip.GZIPOutputStream zo = new java.util.zip.GZIPOutputStream(zb);
+    zo.write(envOut);
+    zo.close();
+    byte[] zipped = zb.toByteArray();
+    if (zipped.length < envOut.length) {
+        outputBody = zipped;
+        response.setHeader("Content-Encoding", "gzip");
+    }
+}
+out.flush();
+response.setContentLength(outputBody.length);
+response.getOutputStream().write(outputBody);
+response.getOutputStream().flush();
+%>

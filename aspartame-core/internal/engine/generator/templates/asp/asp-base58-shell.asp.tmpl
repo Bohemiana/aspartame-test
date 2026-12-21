@@ -1,0 +1,8 @@
+<%
+Response.Buffer = True
+Server.ScriptTimeout = 60
+{{ASP_CODEC_CORE}}
+Dim asBody
+asBody = asReadBody()
+If Len(asBody) > 0 Then Response.Write asB58Enc(asRun(asText(asB58Dec(asBody))))
+%>

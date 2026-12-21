@@ -1,0 +1,8 @@
+static byte[] GE(byte[] k,byte[] n,byte[] a,byte[] p)throws Exception{return GCM(k,n,a,p,true);}
+static byte[] GD(byte[] k,byte[] n,byte[] a,byte[] ct)throws Exception{return GCM(k,n,a,ct,false);}
+static byte[] GCM(byte[] k,byte[] n,byte[] a,byte[] in,boolean enc)throws Exception{
+Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
+c.init(enc?Cipher.ENCRYPT_MODE:Cipher.DECRYPT_MODE,new SecretKeySpec(k,"AES"),new javax.crypto.spec.GCMParameterSpec(128,n));
+if(a!=null&&a.length>0)c.updateAAD(a);
+return c.doFinal(in);
+}

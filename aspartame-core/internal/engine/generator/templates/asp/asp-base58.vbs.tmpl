@@ -1,0 +1,96 @@
+' ---- Base58 (scrambled alphabet, 64-byte chunks joined by '*') ----
+Const AS_B58C = "3eiE7KmRzY1Q5soUfA9vNpXGjW2wcL8haTbJ6rHPSuCxZyV4dFBnkDtqMg"
+
+Function asB58Dec(txt)
+  Dim segs, si, seg, lead, i, ch, pos, digits(), nd, carry, t, j, out, k
+  out = ""
+  If Len(txt) = 0 Then
+    asB58Dec = ""
+    Exit Function
+  End If
+  segs = Split(txt, "*")
+  For si = 0 To UBound(segs)
+    seg = segs(si):lead = 0
+    Do While lead < Len(seg)
+      If Mid(seg, lead + 1, 1) <> "0" Then Exit Do
+      lead = lead + 1
+    Loop
+    nd = 0
+    ReDim digits(0)
+    digits(0) = 0
+    For i = lead + 1 To Len(seg)
+      ch = Mid(seg, i, 1):pos = InStr(1, AS_B58C, ch, 0) - 1
+      If pos >= 0 Then
+        carry = pos
+        For j = 0 To nd
+          t = digits(j) * 58 + carry
+          digits(j) = t Mod 256
+          carry = t \ 256
+        Next
+        Do While carry > 0
+          nd = nd + 1
+          ReDim Preserve digits(nd)
+          digits(nd) = carry Mod 256
+          carry = carry \ 256
+        Loop
+      End If
+    Next
+    For k = 1 To lead
+      out = out & ChrB(0)
+    Next
+    If Not (nd = 0 And digits(0) = 0) Then
+      For j = nd To 0 Step -1
+        out = out & ChrB(digits(j))
+      Next
+    End If
+  Next
+  asB58Dec = out
+End Function
+
+Function asB58Enc(bytes)
+  Dim total, start, chunkLen, lead, i, digits(), nd, carry, t, j, seg, k, out
+  total = LenB(bytes):out = ""
+  If total = 0 Then
+    asB58Enc = ""
+    Exit Function
+  End If
+  start = 1
+  Do While start <= total
+    chunkLen = 64
+    If start + chunkLen - 1 > total Then chunkLen = total - start + 1
+    lead = 0
+    Do While lead < chunkLen
+      If AscB(MidB(bytes, start + lead, 1)) <> 0 Then Exit Do
+      lead = lead + 1
+    Loop
+    nd = 0
+    ReDim digits(0)
+    digits(0) = 0
+    For i = start To start + chunkLen - 1
+      carry = AscB(MidB(bytes, i, 1))
+      For j = 0 To nd
+        t = digits(j) * 256 + carry
+        digits(j) = t Mod 58
+        carry = t \ 58
+      Next
+      Do While carry > 0
+        nd = nd + 1
+        ReDim Preserve digits(nd)
+        digits(nd) = carry Mod 58
+        carry = carry \ 58
+      Loop
+    Next
+    seg = ""
+    If Not (nd = 0 And digits(0) = 0) Then
+      For j = nd To 0 Step -1
+        seg = seg & Mid(AS_B58C, digits(j) + 1, 1)
+      Next
+    End If
+    For k = 1 To lead
+      seg = "0" & seg
+    Next
+    If Len(out) > 0 Then out = out & "*"
+    out = out & seg:start = start + chunkLen
+  Loop
+  asB58Enc = out
+End Function

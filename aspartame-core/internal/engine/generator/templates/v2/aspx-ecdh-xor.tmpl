@@ -1,0 +1,23 @@
+private static byte[] Seal(byte[] key, byte[] nonce, byte[] aad, byte[] plain) {
+byte[] ek, mk;
+using (HMACSHA256 h = new HMACSHA256(key)) { ek = h.ComputeHash(Encoding.ASCII.GetBytes("aspa-xor-enc")); }
+using (HMACSHA256 h = new HMACSHA256(key)) { mk = h.ComputeHash(Encoding.ASCII.GetBytes("aspa-xor-mac")); }
+byte[] ct = XorStream(ek, nonce, plain);
+byte[] tag; using (HMACSHA256 mh = new HMACSHA256(mk)) { tag = mh.ComputeHash(Cat(aad, nonce, ct)); } Array.Resize(ref tag, 16);
+return Cat(ct, tag);
+}
+private static byte[] Open(byte[] key, byte[] nonce, byte[] aad, byte[] input) {
+if (input.Length < 16) throw new CryptographicException(); int n = input.Length - 16;
+byte[] ek, mk;
+using (HMACSHA256 h = new HMACSHA256(key)) { ek = h.ComputeHash(Encoding.ASCII.GetBytes("aspa-xor-enc")); }
+using (HMACSHA256 h = new HMACSHA256(key)) { mk = h.ComputeHash(Encoding.ASCII.GetBytes("aspa-xor-mac")); }
+byte[] ct = input.Take(n).ToArray();
+byte[] tag; using (HMACSHA256 mh = new HMACSHA256(mk)) { tag = mh.ComputeHash(Cat(aad, nonce, ct)); } Array.Resize(ref tag, 16);
+if (!Eq(tag, input.Skip(n).ToArray())) throw new CryptographicException();
+return XorStream(ek, nonce, ct);
+}
+private static byte[] XorStream(byte[] ek, byte[] nonce, byte[] data) {
+byte[] o = new byte[data.Length]; int nb = (data.Length + 31) / 32;
+using (HMACSHA256 h = new HMACSHA256(ek)) { for (int i = 0; i < nb; i++) { byte[] ctr = new byte[] { (byte)(i >> 24), (byte)(i >> 16), (byte)(i >> 8), (byte)i }; byte[] kb = h.ComputeHash(Cat(nonce, ctr)); int m = Math.Min(32, data.Length - i * 32); for (int j = 0; j < m; j++) o[i * 32 + j] = (byte)(data[i * 32 + j] ^ kb[j]); } }
+return o;
+}

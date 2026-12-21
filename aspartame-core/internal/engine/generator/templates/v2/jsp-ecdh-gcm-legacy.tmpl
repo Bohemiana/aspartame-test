@@ -1,0 +1,46 @@
+static void I32(byte[] b){for(int i=15;i>11;i--){b[i]++;if(b[i]!=0)break;}}
+static long TL(byte[] b,int o){long v=0L;for(int i=0;i<8;i++)v=(v<<8)|(long)(b[o+i]&255);return v;}
+static byte[] FL(long a,long c){byte[] r=new byte[16];for(int i=0;i<8;i++){r[i]=(byte)(a>>>(56-i*8));r[8+i]=(byte)(c>>>(56-i*8));}return r;}
+static long[] GM(long[] x,long[] y){
+long z0=0L,z1=0L,v0=x[0],v1=x[1];
+for(int i=0;i<128;i++){
+if(((y[i>>6]>>>(63-(i&63)))&1L)!=0L){z0^=v0;z1^=v1;}
+long l=v1&1L;
+v1=(v1>>>1)|(v0<<63);
+v0>>>=1;
+if(l!=0L)v0^=0xe100000000000000L;
+}
+return new long[]{z0,z1};
+}
+static long[] GB(long[] h,long[] y,byte[] b,int o,int n){
+long a=0L,c=0L;
+for(int i=0;i<16;i++){long v=i<n?(long)(b[o+i]&255):0L;if(i<8)a=(a<<8)|v;else c=(c<<8)|v;}
+y[0]^=a;y[1]^=c;
+return GM(y,h);
+}
+static long[] GH(long[] h,long[] y,byte[] d){for(int i=0;i<d.length;i+=16)y=GB(h,y,d,i,Math.min(16,d.length-i));return y;}
+static byte[] GCM(byte[] k,byte[] n,byte[] a,byte[] in,boolean enc)throws Exception{
+Cipher c=Cipher.getInstance("AES/ECB/NoPadding");
+c.init(Cipher.ENCRYPT_MODE,new SecretKeySpec(k,"AES"));
+byte[] h=c.doFinal(new byte[16]);
+byte[] j0=new byte[16];System.arraycopy(n,0,j0,0,12);j0[15]=1;
+byte[] ct,tag=null;
+if(enc){ct=in;}else{if(in.length<16)throw new Exception("gcm: too short");ct=Arrays.copyOfRange(in,0,in.length-16);tag=Arrays.copyOfRange(in,in.length-16,in.length);}
+byte[] ob=new byte[ct.length];byte[] cb=j0.clone();
+for(int i=0;i<ct.length;i+=16){I32(cb);byte[] ks=c.doFinal(cb);int m=Math.min(16,ct.length-i);for(int j=0;j<m;j++)ob[i+j]=(byte)(ct[i+j]^ks[j]);}
+long[] hl=new long[]{TL(h,0),TL(h,8)};
+long[] y=new long[]{0L,0L};
+byte[] md=enc?ob:ct;
+if(a!=null&&a.length>0)y=GH(hl,y,a);
+y=GH(hl,y,md);
+byte[] lb=new byte[16];long ab=a==null?0L:((long)a.length)*8L,cb2=((long)md.length)*8L;
+for(int i=0;i<8;i++){lb[i]=(byte)(ab>>>(56-i*8));lb[8+i]=(byte)(cb2>>>(56-i*8));}
+y=GB(hl,y,lb,0,16);
+byte[] ej=c.doFinal(j0);
+byte[] tb=FL(y[0]^TL(ej,0),y[1]^TL(ej,8));
+if(enc){byte[] out=new byte[ob.length+16];System.arraycopy(ob,0,out,0,ob.length);System.arraycopy(tb,0,out,ob.length,16);return out;}
+if(!MessageDigest.isEqual(tb,tag))throw new Exception("gcm: tag mismatch");
+return ob;
+}
+static byte[] GE(byte[] k,byte[] n,byte[] a,byte[] p)throws Exception{return GCM(k,n,a,p,true);}
+static byte[] GD(byte[] k,byte[] n,byte[] a,byte[] ct)throws Exception{return GCM(k,n,a,ct,false);}

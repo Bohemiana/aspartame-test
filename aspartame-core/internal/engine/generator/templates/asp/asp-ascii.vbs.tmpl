@@ -1,0 +1,20 @@
+' ---- ASCII decode only (three decimal digits per byte) ----
+Function asAsciiDec(txt)
+  Dim i, n, s
+  s = ""
+  For i = 1 To Len(txt) - 2 Step 3
+    n = CLng(Mid(txt, i, 3))
+    If n > 0 And n < 256 Then s = s & Chr(n)
+  Next
+  asAsciiDec = s
+End Function
+
+Function asAsciiEnc(bytes)
+  Dim i, n, s
+  s = ""
+  For i = 1 To LenB(bytes)
+    n = AscB(MidB(bytes, i, 1))
+    s = s & Right("00" & CStr(n), 3)
+  Next
+  asAsciiEnc = s
+End Function

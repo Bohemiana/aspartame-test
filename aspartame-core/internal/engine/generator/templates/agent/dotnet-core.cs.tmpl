@@ -1,0 +1,474 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Collections.Generic;
+using System.Threading;
+using System.Web;
+
+/*
+ * Aspartame Agent Protocol v2 (AAP/2) -- .NET backend.
+ *
+ * Framing, inside the AES-128-CBC + HMAC-SHA256 envelope:
+ *   request : [1B op][4B cid big-endian][body...]
+ *   response: [1B op][4B cid big-endian][1B status][body...]
+ *   status  : 0=ok 1=eof 2=timeout 3=error
+ *
+ * A channel owns a live TcpClient plus a background reader thread that pushes
+ * everything the peer sends into a queue.  Because the queue outlives the
+ * request, RECV and RECV_MULTI can long-poll for a reply that only arrives
+ * after the write request already completed -- that persistence is what lets
+ * interactive, request-coupled protocols (SSH, MySQL, RDP) work over a
+ * transport that has no notion of a connection.
+ *
+ * Packet economy: opcode 'X' fuses "write these bytes" and "read whatever the
+ * peer sends back" into a single HTTP request, halving the round trips a
+ * request/response protocol needs versus a separate SEND then RECV.
+ */
+public static class Aap
+{
+    const int MAXCH = 64;
+    /// <summary>
+    /// Per-channel buffering allowance. Generous on purpose: see QMEM_MAX.
+    /// </summary>
+    /// <summary>
+    /// Backpressure threshold for the agent AS A WHOLE, across all channels.
+    ///
+    /// <p>Global rather than per-channel on purpose. A per-channel cap
+    /// backpressures the peer as soon as ONE channel is slow, filling that
+    /// server's own socket send buffer and blocking its writes -- the proxy can
+    /// stall the very site it forwards for. Blocking only when the entire agent
+    /// is out of room keeps ordinary traffic invisible to the target.
+    ///
+    /// <p>It also makes the heap bound this single number rather than
+    /// MAXCH * QMAX, so it is tunable without a combinatorial blow-up.
+    /// </summary>
+    const long QMEM_MAX = 64L * 1024 * 1024;
+    /// <summary>Live payload bytes queued across all channels.</summary>
+    static long QMEM = 0;
+
+    static readonly byte[] K = Convert.FromBase64String("{{AES_KEY_B64}}");
+    static readonly byte[] IV = Convert.FromBase64String("{{IV_B64}}");
+    static readonly byte[] HK = Convert.FromBase64String("{{HMAC_KEY}}");
+    static readonly Encoding LATIN = Encoding.GetEncoding(28591);
+
+    sealed class Ch
+    {
+        public TcpClient Client;
+        public NetworkStream Stream;
+        public readonly Queue<byte[]> Q = new Queue<byte[]>();
+        public readonly object Gate = new object();
+        public volatile bool Eof;
+        public volatile bool Dead;
+
+        public void Write(byte[] d) { Stream.Write(d, 0, d.Length); Stream.Flush(); }
+
+        // Returns queued bytes, a zero-length array at end of stream, or null
+        // when the wait elapsed with nothing arriving.
+        public byte[] Read(int ms)
+        {
+            lock (Gate)
+            {
+                if (Q.Count > 0) return Pop();
+                if (Eof) return new byte[0];
+                if (ms <= 0) return null;
+                Monitor.Wait(Gate, ms);
+                if (Q.Count > 0) return Pop();
+                return Eof ? new byte[0] : null;
+            }
+        }
+
+        public bool TryTake(out byte[] d)
+        {
+            lock (Gate)
+            {
+                if (Q.Count > 0) { d = Pop(); return true; }
+                d = null;
+                return false;
+            }
+        }
+
+        byte[] Pop()
+        {
+            byte[] d = Q.Dequeue();
+            // Single dequeue point, so the global gauge cannot drift. A leaked
+            // gauge would pin QMEM high and throttle the pump forever.
+            Interlocked.Add(ref QMEM, -d.Length);
+            return d;
+        }
+
+        public void Close()
+        {
+            Dead = true;
+            try { Client.Close(); } catch { }
+            lock (Gate) { Monitor.PulseAll(Gate); }
+        }
+    }
+
+    /// <summary>
+    /// Max bytes one OP_M round trip carries for a single channel.
+    ///
+    /// <p>Every byte still costs one HTTP request, so this must sit well above
+    /// the pump block size or throughput is pinned at blocksize/RTT.
+    /// </summary>
+    const int DRAINMAX = 262144;
+    /// <summary>Pump read size, so bulk transfers are not chopped into 16KB entries.</summary>
+    const int PUMPBUF = 65536;
+    /// <summary>
+    /// Total payload budget for ONE OP_M reply, across all channels.
+    ///
+    /// <p>DRAINMAX alone is per-channel, so N busy channels could produce
+    /// N*DRAINMAX in a single response (18 channels = 4.6MB). Base64 + AES over
+    /// that outlives the client's read deadline, the client discards the reply,
+    /// and those bytes are already gone from the queues — unrecoverable loss
+    /// that silently corrupts the proxied stream. Unreached channels keep their
+    /// data and are served by the next round.
+    /// </summary>
+    const int MREPLY_MAX = 1024 * 1024;
+
+    static readonly Dictionary<int, Ch> CH = new Dictionary<int, Ch>();
+    static readonly object CHLOCK = new object();
+    static int SEQ = Environment.TickCount & 0x3fffffff;
+    static readonly RandomNumberGenerator RNG = RandomNumberGenerator.Create();
+
+    static byte[] Cut(byte[] a, int o, int n)
+    {
+        if (o < 0) o = 0;
+        if (n < 0 || o + n > a.Length) n = a.Length - o;
+        byte[] r = new byte[n];
+        System.Buffer.BlockCopy(a, o, r, 0, n);
+        return r;
+    }
+    static int U16(byte[] a, int o) { return (a[o] << 8) | a[o + 1]; }
+    static int I32(byte[] a, int o)
+    {
+        return (a[o] << 24) | (a[o + 1] << 16) | (a[o + 2] << 8) | a[o + 3];
+    }
+    static byte[] Cat(byte[][] v)
+    {
+        int n = 0;
+        for (int i = 0; i < v.Length; i++) n += v[i].Length;
+        byte[] r = new byte[n];
+        int p = 0;
+        for (int i = 0; i < v.Length; i++) { System.Buffer.BlockCopy(v[i], 0, r, p, v[i].Length); p += v[i].Length; }
+        return r;
+    }
+    static byte[] Msg(string s) { return LATIN.GetBytes(s); }
+
+    static void Pump(object arg)
+    {
+        Ch ch = (Ch)arg;
+        byte[] buf = new byte[PUMPBUF];
+        try
+        {
+            while (true)
+            {
+                int r = ch.Stream.Read(buf, 0, buf.Length);
+                if (r <= 0) break;
+                // Throttle only when the whole agent is out of buffering room.
+                // A per-channel limit here stops reading a peer that is merely
+                // slow to be consumed, filling the target server's own send
+                // buffer and stalling it -- the proxy must never be able to
+                // DoS the site it forwards for.
+                while (Interlocked.Read(ref QMEM) > QMEM_MAX && !ch.Dead) Thread.Sleep(20);
+                if (ch.Dead) break;
+                Interlocked.Add(ref QMEM, r);
+                byte[] d = new byte[r];
+                System.Buffer.BlockCopy(buf, 0, d, 0, r);
+                lock (ch.Gate)
+                {
+                    ch.Q.Enqueue(d);
+                    Monitor.PulseAll(ch.Gate);
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            ch.Eof = true;
+            lock (ch.Gate) { Monitor.PulseAll(ch.Gate); }
+        }
+    }
+    /// <summary>Verify, decrypt, execute one frame, and return the base64 reply.</summary>
+    public static string Handle(HttpContext ctx, string impl)
+    {
+        byte[] raw = new byte[0];
+        try
+        {
+            using (Stream s = ctx.Request.InputStream)
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = s.Read(b, 0, b.Length)) > 0) ms.Write(b, 0, n);
+                raw = ms.ToArray();
+            }
+        }
+        catch { }
+        if (raw.Length == 0) { ctx.Response.StatusCode = 400; return ""; }
+
+        byte[] dec;
+        try { dec = Convert.FromBase64String(LATIN.GetString(raw).Trim()); }
+        catch { ctx.Response.StatusCode = 400; return ""; }
+        if (dec.Length < 32) { ctx.Response.StatusCode = 400; return ""; }
+        byte[] tag = Cut(dec, dec.Length - 32, 32);
+        byte[] ct = Cut(dec, 0, dec.Length - 32);
+
+        byte[] plain;
+        try
+        {
+            using (Aes aes = Aes.Create())
+            {
+                aes.Key = K; aes.IV = IV; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                using (ICryptoTransform t = aes.CreateDecryptor())
+                    plain = t.TransformFinalBlock(ct, 0, ct.Length);
+            }
+        }
+        catch { ctx.Response.StatusCode = 400; return ""; }
+
+        using (HMACSHA256 h = new HMACSHA256(HK))
+        {
+            byte[] want = h.ComputeHash(plain);
+            if (!FixedEq(want, tag)) { ctx.Response.StatusCode = 400; return ""; }
+        }
+        if (plain.Length < 5) { ctx.Response.StatusCode = 400; return ""; }
+
+        int op = plain[0];
+        int cid = I32(plain, 1);
+        byte[] body = Cut(plain, 5, plain.Length - 5);
+        int status;
+        byte[] rbody;
+        Exec(op, ref cid, body, impl, out status, out rbody);
+
+        byte[] resp = Cat(new byte[][] {
+            new byte[] { (byte)op },
+            new byte[] { (byte)(cid >> 24), (byte)(cid >> 16), (byte)(cid >> 8), (byte)cid },
+            new byte[] { (byte)status },
+            rbody });
+
+        byte[] ni = new byte[16];
+        RNG.GetBytes(ni);
+        byte[] enc2;
+        using (Aes aes = Aes.Create())
+        {
+            aes.Key = K; aes.IV = ni; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+            using (ICryptoTransform t = aes.CreateEncryptor())
+                enc2 = t.TransformFinalBlock(resp, 0, resp.Length);
+        }
+        // Declare outside the using: a declaration is not a legal embedded
+        // statement, so `using (...) byte[] tg2 = ...;` never compiled — every
+        // ASPX/ASHX/ASMX agent died at build time.
+        byte[] tg2;
+        using (HMACSHA256 h = new HMACSHA256(HK)) { tg2 = h.ComputeHash(resp); }
+
+        ctx.Response.ContentType = "application/octet-stream";
+        return Convert.ToBase64String(Cat(new byte[][] { ni, enc2, tg2 }));
+    }
+
+    /// <summary>Constant-time compare; a plain == here would leak the MAC.</summary>
+    static bool FixedEq(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+        return diff == 0;
+    }
+    static void Exec(int op, ref int cid, byte[] body, string impl,
+                     out int status, out byte[] rbody)
+    {
+        status = 0;
+        rbody = new byte[0];
+
+        if (op == 'H')
+        {
+            // Capability handshake, so the client never has to guess the
+            // backend model from the file extension.
+            rbody = Msg("AAP/2 stateful=1 maxch=" + MAXCH + " impl=" + impl);
+            return;
+        }
+
+        if (op == 'O')
+        {
+            int z = Array.IndexOf(body, (byte)0);
+            if (z < 0) { status = 3; rbody = Msg("bad target"); return; }
+            string target = LATIN.GetString(body, 0, z);
+            int c = target.LastIndexOf(':');
+            if (c < 0) { status = 3; rbody = Msg("bad target"); return; }
+            string host = target.Substring(0, c);
+            int port;
+            if (!int.TryParse(target.Substring(c + 1).Trim(), out port))
+            { status = 3; rbody = Msg("bad port"); return; }
+
+            lock (CHLOCK)
+            {
+                if (CH.Count >= MAXCH) { status = 3; rbody = Msg("channel cap"); return; }
+            }
+            TcpClient tc = null;
+            try
+            {
+                tc = new TcpClient();
+                IAsyncResult ar = tc.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(5000)) throw new TimeoutException("connect timeout");
+                tc.EndConnect(ar);
+                tc.NoDelay = true;
+                tc.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                Ch ch = new Ch();
+                ch.Client = tc;
+                ch.Stream = tc.GetStream();
+                int id;
+                lock (CHLOCK) { id = (++SEQ) & 0x7fffffff; CH[id] = ch; }
+                cid = id;
+                ThreadPool.QueueUserWorkItem(Pump, ch);
+                if (z + 1 < body.Length) ch.Write(Cut(body, z + 1, body.Length - z - 1));
+                // Return the allocated id as 4 big-endian bytes; the client reads
+                // the channel id from the payload, not from the echoed header.
+                rbody = new byte[] {
+                    (byte)(id >> 24), (byte)(id >> 16), (byte)(id >> 8), (byte)id };
+            }
+            catch (Exception ex)
+            {
+                if (tc != null) { try { tc.Close(); } catch { } }
+                status = 3;
+                rbody = Msg("connect: " + ex.Message);
+            }
+            return;
+        }
+
+        if (op == 'X' || op == 'R' || op == 'S' || op == 'C')
+        {
+            Ch ch;
+            lock (CHLOCK) { CH.TryGetValue(cid, out ch); }
+            if (ch == null)
+            {
+                if (op == 'C') return;                 // already gone: nothing to do
+                status = (op == 'R') ? 1 : 3;
+                rbody = (op == 'R') ? new byte[0] : Msg("no channel");
+                return;
+            }
+
+            if (op == 'C') { lock (CHLOCK) CH.Remove(cid); ch.Close(); return; }
+
+            if (op == 'S')
+            {
+                try { ch.Write(body); }
+                catch (Exception ex) { status = 3; rbody = Msg("io: " + ex.Message); }
+                return;
+            }
+
+            // 'X' body = [2B pollMs][payload];  'R' body = [2B pollMs]
+            int poll = 500, off = 0;
+            if (op == 'X') { if (body.Length >= 2) { poll = U16(body, 0); off = 2; } }
+            else if (body.Length >= 2) poll = U16(body, 0);
+
+            try
+            {
+                if (op == 'X' && body.Length > off) ch.Write(Cut(body, off, body.Length - off));
+                if (op == 'X' && poll == 0xffff)
+                {
+                    // Write-only: a concurrent poll owns this channel's
+                    // buffer, so draining here would race it and reorder the
+                    // stream. A 0 poll cannot express this -- it still drains
+                    // whatever is already waiting.
+                    status = 2;
+                }
+                else
+                {
+                    byte[] d = ch.Read(poll);
+                    if (d == null) status = 2;                    // nothing yet, keep the channel
+                    else if (d.Length == 0) { status = 1; lock (CHLOCK) CH.Remove(cid); ch.Close(); }
+                    else { status = 0; rbody = d; }
+                }
+            }
+            catch (Exception ex)
+            {
+                status = 3; rbody = Msg("io: " + ex.Message);
+                lock (CHLOCK) CH.Remove(cid);
+                ch.Close();
+            }
+            return;
+        }
+
+        if (op == 'M')
+        {
+            int n = body.Length >= 2 ? U16(body, 0) : 0;
+            int p = 2;
+            int[] cids = new int[n];
+            for (int i = 0; i < n && p + 4 <= body.Length; i++) { cids[i] = I32(body, p); p += 4; }
+            int poll = (p + 2 <= body.Length) ? U16(body, p) : 500;
+            long deadline = Environment.TickCount + poll;
+            MemoryStream bo = new MemoryStream();
+            int found = 0;
+            int replyBytes = 0;
+            while (true)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    // Budget spent: leave the rest queued for the next round
+                    // instead of overrunning the client's read deadline.
+                    if (replyBytes >= MREPLY_MAX) break;
+                    Ch ch;
+                    lock (CHLOCK) { CH.TryGetValue(cids[i], out ch); }
+                    if (ch == null) continue;
+                    // Drain everything queued for this channel, bounded by the
+                    // per-channel cap and the remaining reply budget. Taking a
+                    // single 16KB entry pinned throughput at blocksize/RTT.
+                    MemoryStream cb = null;
+                    int total = 0;
+                    bool eof = false;
+                    lock (ch.Gate)
+                    {
+                        while (total < DRAINMAX && (replyBytes + total) < MREPLY_MAX)
+                        {
+                            byte[] d;
+                            if (!ch.TryTake(out d))
+                            {
+                                if (ch.Eof) eof = true;
+                                break;
+                            }
+                            if (cb == null) cb = new MemoryStream();
+                            cb.Write(d, 0, d.Length);
+                            total += d.Length;
+                        }
+                        if (ch.Eof) eof = true;
+                    }
+                    if (eof) { lock (CHLOCK) CH.Remove(cids[i]); ch.Close(); }
+                    if (!eof && total == 0) continue;
+                    byte[] hdr = new byte[] {
+                        (byte)(cids[i] >> 24), (byte)(cids[i] >> 16), (byte)(cids[i] >> 8), (byte)cids[i],
+                        (byte)(eof ? 1 : 0),
+                        (byte)(total >> 24), (byte)(total >> 16), (byte)(total >> 8), (byte)total };
+                    bo.Write(hdr, 0, hdr.Length);
+                    if (total > 0)
+                    {
+                        byte[] flat = cb.ToArray();
+                        bo.Write(flat, 0, flat.Length);
+                    }
+                    replyBytes += total;
+                    found++;
+                }
+                // One reply carries every channel that became ready, so
+                // returning as soon as any does collapses N polls into 1.
+                if (found > 0 || Environment.TickCount >= deadline) break;
+                Thread.Sleep(15);
+            }
+            rbody = Cat(new byte[][] { new byte[] { (byte)(found >> 8), (byte)found }, bo.ToArray() });
+            return;
+        }
+
+        if (op == 'U')
+        {
+            int z = Array.IndexOf(body, (byte)0);
+            if (z < 0) { status = 3; rbody = Msg("bad path"); return; }
+            string path = Encoding.UTF8.GetString(body, 0, z);
+            byte[] data = Cut(body, z + 1, body.Length - z - 1);
+            try { File.WriteAllBytes(path, data); rbody = Msg("OK:" + data.Length); }
+            catch { status = 3; rbody = Msg("write failed"); }
+            return;
+        }
+
+        status = 3;
+        rbody = Msg("unknown opcode");
+    }
+}

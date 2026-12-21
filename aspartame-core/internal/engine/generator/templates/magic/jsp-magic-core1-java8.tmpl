@@ -1,0 +1,2 @@
+static String B64(byte[] d){return java.util.Base64.getEncoder().encodeToString(d);}
+static byte[] UB(String s){return java.util.Base64.getMimeDecoder().decode(s);}

@@ -1,0 +1,17 @@
+static byte[] GE(byte[] k,byte[] n,byte[] a,byte[] p)throws Exception{return GCM(k,n,a,p,true);}
+static byte[] GD(byte[] k,byte[] n,byte[] a,byte[] ct)throws Exception{return GCM(k,n,a,ct,false);}
+static byte[] GCM(byte[] k,byte[] n,byte[] a,byte[] in,boolean enc)throws Exception{
+byte[] ek=HM(k,U8("aspa-xor-enc")),mk=HM(k,U8("aspa-xor-mac"));
+if(enc){
+int nb=(in.length+31)/32;byte[] ks=new byte[nb*32];
+for(int i=0;i<nb;i++){byte[] ctr=new byte[16];System.arraycopy(n,0,ctr,0,16);ctr[12]=(byte)(i>>>24);ctr[13]=(byte)(i>>>16);ctr[14]=(byte)(i>>>8);ctr[15]=(byte)i;byte[] kb=HM(ek,ctr);System.arraycopy(kb,0,ks,i*32,kb.length);}
+byte[] ct=new byte[in.length];for(int i=0;i<in.length;i++)ct[i]=(byte)(in[i]^ks[i]);
+byte[] tag=HM(mk,CB(a,CB(n,ct)));byte[] out=Arrays.copyOf(ct,ct.length+16);System.arraycopy(tag,0,out,ct.length,16);return out;
+}
+if(in.length<16)throw new Exception("xor: too short");
+byte[] ct=Arrays.copyOfRange(in,0,in.length-16),tag=Arrays.copyOfRange(in,in.length-16,in.length);
+byte[] exp=HM(mk,CB(a,CB(n,ct)));if(!MessageDigest.isEqual(Arrays.copyOf(exp,16),tag))throw new Exception("xor: tag mismatch");
+int nb=(ct.length+31)/32;byte[] ks=new byte[nb*32];
+for(int i=0;i<nb;i++){byte[] ctr=new byte[16];System.arraycopy(n,0,ctr,0,16);ctr[12]=(byte)(i>>>24);ctr[13]=(byte)(i>>>16);ctr[14]=(byte)(i>>>8);ctr[15]=(byte)i;byte[] kb=HM(ek,ctr);System.arraycopy(kb,0,ks,i*32,kb.length);}
+byte[] out=new byte[ct.length];for(int i=0;i<ct.length;i++)out[i]=(byte)(ct[i]^ks[i]);return out;
+}

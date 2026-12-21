@@ -1,0 +1,201 @@
+var SBOX = null, TE0 = null, TE1 = null, TE2 = null, TE3 = null;
+function aesInit() {
+  var hx = "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0" +
+           "b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b275" +
+           "09832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cf" +
+           "d0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2" +
+           "cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdb" +
+           "e0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08" +
+           "ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9e" +
+           "e1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16";
+  var i, s, s2, s3;
+  if (SBOX) return;
+  SBOX = [];
+  for (i = 0; i < 256; i++) SBOX.push(parseInt(hx.substr(i * 2, 2), 16));
+  TE0 = []; TE1 = []; TE2 = []; TE3 = [];
+  for (i = 0; i < 256; i++) {
+    s = SBOX[i];
+    s2 = ((s << 1) ^ (((s & 128) >> 7) * 27)) & 255;
+    s3 = s ^ s2;
+    TE0.push((s2 << 24) | (s << 16) | (s << 8) | s3);
+    TE1.push((s3 << 24) | (s2 << 16) | (s << 8) | s);
+    TE2.push((s << 24) | (s3 << 16) | (s2 << 8) | s);
+    TE3.push((s << 24) | (s << 16) | (s3 << 8) | s2);
+  }
+}
+function xtime(b) { return ((b << 1) ^ (((b & 128) >> 7) * 27)) & 255; }
+function aesExpand(key) {
+  aesInit();
+  var w = [], i, t, rcon = 1;
+  for (i = 0; i < 8; i++) {
+    w.push(((key.charCodeAt(i * 4) & 255) << 24) | ((key.charCodeAt(i * 4 + 1) & 255) << 16) |
+           ((key.charCodeAt(i * 4 + 2) & 255) << 8) | (key.charCodeAt(i * 4 + 3) & 255));
+  }
+  for (i = 8; i < 60; i++) {
+    t = w[i - 1];
+    if (i % 8 == 0) {
+      t = ((SBOX[(t >>> 16) & 255] << 24) | (SBOX[(t >>> 8) & 255] << 16) | (SBOX[t & 255] << 8) | SBOX[(t >>> 24) & 255]) ^ (rcon << 24);
+      rcon = xtime(rcon);
+    } else if (i % 8 == 4) {
+      t = (SBOX[(t >>> 24) & 255] << 24) | (SBOX[(t >>> 16) & 255] << 16) | (SBOX[(t >>> 8) & 255] << 8) | SBOX[t & 255];
+    }
+    w.push(w[i - 8] ^ t);
+  }
+  return w;
+}
+function aesBlock(rk, st) {
+  aesInit();
+  var s0, s1, s2, s3, t0, t1, t2, t3, r;
+  s0 = ((st[0] & 255) << 24) | ((st[1] & 255) << 16) | ((st[2] & 255) << 8) | (st[3] & 255);
+  s1 = ((st[4] & 255) << 24) | ((st[5] & 255) << 16) | ((st[6] & 255) << 8) | (st[7] & 255);
+  s2 = ((st[8] & 255) << 24) | ((st[9] & 255) << 16) | ((st[10] & 255) << 8) | (st[11] & 255);
+  s3 = ((st[12] & 255) << 24) | ((st[13] & 255) << 16) | ((st[14] & 255) << 8) | (st[15] & 255);
+  s0 ^= rk[0]; s1 ^= rk[1]; s2 ^= rk[2]; s3 ^= rk[3];
+  for (r = 1; r < 14; r++) {
+    t0 = TE0[s0 >>> 24] ^ TE1[(s1 >>> 16) & 255] ^ TE2[(s2 >>> 8) & 255] ^ TE3[s3 & 255] ^ rk[4 * r];
+    t1 = TE0[s1 >>> 24] ^ TE1[(s2 >>> 16) & 255] ^ TE2[(s3 >>> 8) & 255] ^ TE3[s0 & 255] ^ rk[4 * r + 1];
+    t2 = TE0[s2 >>> 24] ^ TE1[(s3 >>> 16) & 255] ^ TE2[(s0 >>> 8) & 255] ^ TE3[s1 & 255] ^ rk[4 * r + 2];
+    t3 = TE0[s3 >>> 24] ^ TE1[(s0 >>> 16) & 255] ^ TE2[(s1 >>> 8) & 255] ^ TE3[s2 & 255] ^ rk[4 * r + 3];
+    s0 = t0; s1 = t1; s2 = t2; s3 = t3;
+  }
+  t0 = ((SBOX[s0 >>> 24] << 24) | (SBOX[(s1 >>> 16) & 255] << 16) | (SBOX[(s2 >>> 8) & 255] << 8) | SBOX[s3 & 255]) ^ rk[56];
+  t1 = ((SBOX[s1 >>> 24] << 24) | (SBOX[(s2 >>> 16) & 255] << 16) | (SBOX[(s3 >>> 8) & 255] << 8) | SBOX[s0 & 255]) ^ rk[57];
+  t2 = ((SBOX[s2 >>> 24] << 24) | (SBOX[(s3 >>> 16) & 255] << 16) | (SBOX[(s0 >>> 8) & 255] << 8) | SBOX[s1 & 255]) ^ rk[58];
+  t3 = ((SBOX[s3 >>> 24] << 24) | (SBOX[(s0 >>> 16) & 255] << 16) | (SBOX[(s1 >>> 8) & 255] << 8) | SBOX[s2 & 255]) ^ rk[59];
+  st[0] = (t0 >>> 24) & 255; st[1] = (t0 >>> 16) & 255; st[2] = (t0 >>> 8) & 255; st[3] = t0 & 255;
+  st[4] = (t1 >>> 24) & 255; st[5] = (t1 >>> 16) & 255; st[6] = (t1 >>> 8) & 255; st[7] = t1 & 255;
+  st[8] = (t2 >>> 24) & 255; st[9] = (t2 >>> 16) & 255; st[10] = (t2 >>> 8) & 255; st[11] = t2 & 255;
+  st[12] = (t3 >>> 24) & 255; st[13] = (t3 >>> 16) & 255; st[14] = (t3 >>> 8) & 255; st[15] = t3 & 255;
+  return st;
+}
+var gRK = null, gKeyHex = null;
+function aesUse(key) {
+  var h = hexEn(key);
+  if (gRK && gKeyHex == h) return gRK;
+  gRK = aesExpand(key);
+  gKeyHex = h;
+  return gRK;
+}
+function aesCtr(key, iv, data) {
+  var rk = aesUse(key), i, k, n = data.length, st = [], ctr = [], o = [];
+  for (i = 0; i < 16; i++) ctr.push(iv.charCodeAt(i) & 255);
+  for (k = 0; k < n; k += 16) {
+    for (i = 0; i < 16; i++) st[i] = ctr[i];
+    aesBlock(rk, st);
+    o.push(String.fromCharCode(
+      (data.charCodeAt(k) & 255) ^ st[0], (data.charCodeAt(k + 1) & 255) ^ st[1],
+      (data.charCodeAt(k + 2) & 255) ^ st[2], (data.charCodeAt(k + 3) & 255) ^ st[3],
+      (data.charCodeAt(k + 4) & 255) ^ st[4], (data.charCodeAt(k + 5) & 255) ^ st[5],
+      (data.charCodeAt(k + 6) & 255) ^ st[6], (data.charCodeAt(k + 7) & 255) ^ st[7],
+      (data.charCodeAt(k + 8) & 255) ^ st[8], (data.charCodeAt(k + 9) & 255) ^ st[9],
+      (data.charCodeAt(k + 10) & 255) ^ st[10], (data.charCodeAt(k + 11) & 255) ^ st[11],
+      (data.charCodeAt(k + 12) & 255) ^ st[12], (data.charCodeAt(k + 13) & 255) ^ st[13],
+      (data.charCodeAt(k + 14) & 255) ^ st[14], (data.charCodeAt(k + 15) & 255) ^ st[15]));
+    for (i = 15; i >= 0; i--) { ctr[i]++; if (ctr[i] < 256) break; ctr[i] = 0; }
+  }
+  return o.join("").substr(0, n);
+}
+function wr32(x) { return String.fromCharCode((x >>> 24) & 255, (x >>> 16) & 255, (x >>> 8) & 255, x & 255); }
+var gGhReady = false, gGhH = [0, 0, 0, 0], gHP = [], gNIB = [], gBitv = [8, 4, 2, 1];
+function ghashBuild(h) {
+  var i, j, p, n, q, lsb;
+  gHP = [];
+  for (i = 0; i < 128; i++) gHP.push([0, 0, 0, 0]);
+  for (j = 0; j < 4; j++) { gGhH[j] = h[j]; gHP[0][j] = h[j]; }
+  for (i = 1; i < 128; i++) {
+    lsb = gHP[i - 1][3] & 1;
+    gHP[i][3] = (gHP[i - 1][3] >>> 1) | (gHP[i - 1][2] << 31);
+    gHP[i][2] = (gHP[i - 1][2] >>> 1) | (gHP[i - 1][1] << 31);
+    gHP[i][1] = (gHP[i - 1][1] >>> 1) | (gHP[i - 1][0] << 31);
+    gHP[i][0] = (gHP[i - 1][0] >>> 1);
+    if (lsb) gHP[i][0] ^= 0xE1000000;
+  }
+  gNIB = [];
+  for (p = 0; p < 32; p++) {
+    var row = [];
+    for (n = 0; n < 16; n++) row.push([0, 0, 0, 0]);
+    gNIB.push(row);
+  }
+  for (p = 0; p < 32; p++) for (n = 1; n < 16; n++) for (j = 0; j < 4; j++) {
+    if (n & gBitv[j]) for (q = 0; q < 4; q++) gNIB[p][n][q] ^= gHP[p * 4 + j][q];
+  }
+  gGhReady = true;
+}
+function gmulTable(xb) {
+  var z0 = 0, z1 = 0, z2 = 0, z3 = 0, p, b, r0, r1;
+  for (p = 0; p < 16; p++) {
+    b = xb[p];
+    r0 = gNIB[2 * p][b >> 4];
+    r1 = gNIB[2 * p + 1][b & 15];
+    z0 ^= r0[0] ^ r1[0];
+    z1 ^= r0[1] ^ r1[1];
+    z2 ^= r0[2] ^ r1[2];
+    z3 ^= r0[3] ^ r1[3];
+  }
+  return [z0, z1, z2, z3];
+}
+function ghash(h, aad, ct) {
+  var y = [0, 0, 0, 0], xb = new Array(16), i, j, off, n, pass, data;
+  if (!gGhReady || gGhH[0] != h[0] || gGhH[1] != h[1] || gGhH[2] != h[2] || gGhH[3] != h[3]) ghashBuild(h);
+  for (pass = 0; pass < 2; pass++) {
+    data = pass == 0 ? aad : ct;
+    n = data.length;
+    for (off = 0; off < n; off += 16) {
+      for (i = 0; i < 16; i++) xb[i] = (off + i < n) ? (data.charCodeAt(off + i) & 255) : 0;
+      for (i = 0; i < 4; i++) {
+        var w = y[i];
+        xb[4 * i] ^= (w >>> 24) & 255;
+        xb[4 * i + 1] ^= (w >>> 16) & 255;
+        xb[4 * i + 2] ^= (w >>> 8) & 255;
+        xb[4 * i + 3] ^= w & 255;
+      }
+      y = gmulTable(xb);
+    }
+  }
+  var l = [0, aad.length * 8, 0, ct.length * 8], o = [];
+  for (i = 0; i < 4; i++) o.push(wr32(l[i]));
+  var lb = o.join(""), b = [];
+  for (i = 0; i < 16; i++) b.push(uch(lb, i));
+  for (i = 0; i < 4; i++) {
+    var w2 = y[i];
+    b[4 * i] ^= (w2 >>> 24) & 255;
+    b[4 * i + 1] ^= (w2 >>> 16) & 255;
+    b[4 * i + 2] ^= (w2 >>> 8) & 255;
+    b[4 * i + 3] ^= w2 & 255;
+  }
+  return gmulTable(b);
+}
+function z16() { var a = [], i; for (i = 0; i < 16; i++) a.push(0); return a; }
+function bytesOf(s) { var a = [], i; for (i = 0; i < 16; i++) a.push(uch(s, i)); return a; }
+function wordsOf(b) {
+  var w = [], i;
+  for (i = 0; i < 4; i++) w.push((b[4 * i] << 24) | (b[4 * i + 1] << 16) | (b[4 * i + 2] << 8) | b[4 * i + 3]);
+  return w;
+}
+
+function gcmSeal(key, nonce, aad, plain) {
+  var rk = aesUse(key), i, h, j0, ct, s, eb, sb = [], tag = "", t0;
+  h = wordsOf(aesBlock(rk, z16()));
+  j0 = nonce + "\u0000\u0000\u0000\u0001";
+  ct = aesCtr(key, nonce + "\u0000\u0000\u0000\u0002", plain);
+  s = ghash(h, aad, ct);
+  eb = aesBlock(rk, bytesOf(j0));
+  for (i = 0; i < 4; i++) sb.push(wr32(s[i]));
+  t0 = sb.join("");
+  for (i = 0; i < 16; i++) tag += String.fromCharCode(uch(t0, i) ^ eb[i]);
+  return ct + tag;
+}
+function gcmOpen(key, nonce, aad, sealed) {
+  var n = sealed.length, ct, s, eb, sb = [], i, tag = "", t0, rk, h;
+  if (n < 16) return "";
+  ct = sealed.substr(0, n - 16);
+  rk = aesUse(key);
+  h = wordsOf(aesBlock(rk, z16()));
+  s = ghash(h, aad, ct);
+  eb = aesBlock(rk, bytesOf(nonce + "\u0000\u0000\u0000\u0001"));
+  for (i = 0; i < 4; i++) sb.push(wr32(s[i]));
+  t0 = sb.join("");
+  for (i = 0; i < 16; i++) tag += String.fromCharCode(uch(t0, i) ^ eb[i]);
+  if (!ctEq(tag, sealed.substr(n - 16, 16))) return "";
+  return aesCtr(key, nonce + "\u0000\u0000\u0000\u0002", ct);
+}

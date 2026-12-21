@@ -1,0 +1,163 @@
+// X25519 纯 PHP Montgomery 梯子实现（生成时选此核心的壳专用）：
+// 字段=Curve25519 素数域 2^255-19，limb 基底 2^15 共 17 肢，
+// 每个运算后都规范化并折叠高位（2^255 ≡ 19）。要求 64 位 PHP int。
+// 语义与钠版一致：标量钳位、u 坐标顶比特清零、共享全零判失败。
+function xfp() {
+    $e = array_fill(0, 17, 32767);
+    $e[0] = 32749;
+    return $e;
+}
+function xfz() { return array_fill(0, 17, 0); }
+function xfo() { $e = array_fill(0, 17, 0); $e[0] = 1; return $e; }
+function xfc($a, $b) {
+    for ($i = 16; $i >= 0; $i--) {
+        if ($a[$i] > $b[$i]) return 1;
+        if ($a[$i] < $b[$i]) return -1;
+    }
+    return 0;
+}
+function xfs($a, $b) {
+    $e = array_fill(0, 17, 0);
+    $borrow = 0;
+    for ($i = 0; $i < 17; $i++) {
+        $d = $a[$i] - $b[$i] - $borrow;
+        if ($d < 0) { $d += 32768; $borrow = 1; } else { $borrow = 0; }
+        $e[$i] = $d;
+    }
+    return $e;
+}
+function xfr($t) {
+    for ($pass = 0; $pass < 3; $pass++) {
+        $n = count($t);
+        for ($i = 0; $i < $n; $i++) {
+            if ($t[$i] >= 32768) {
+                $c = (int) ($t[$i] / 32768);
+                $t[$i] -= $c * 32768;
+                if ($i + 1 < $n) $t[$i + 1] += $c; else $t[] = $c;
+            }
+        }
+        $n = count($t);
+        if ($n > 17) {
+            for ($i = 17; $i < $n; $i++) {
+                if ($t[$i] !== 0) $t[$i - 17] += $t[$i] * 19;
+            }
+            $t = array_slice($t, 0, 17);
+        }
+    }
+    $t = array_values($t) + array_fill(0, 17, 0);
+    $t = array_slice($t, 0, 17);
+    if (xfc($t, xfp()) >= 0) {
+        $t = xfs($t, xfp());
+    }
+    return $t;
+}
+function xfa($a, $b) {
+    $t = array_fill(0, 18, 0);
+    for ($i = 0; $i < 17; $i++) $t[$i] = $a[$i] + $b[$i];
+    return xfr($t);
+}
+function xfb($a, $b) {
+    if (xfc($a, $b) >= 0) return xfs($a, $b);
+    $neg = xfs(xfp(), $b);
+    return xfa($a, $neg);
+}
+function xfm($a, $b) {
+    $t = array_fill(0, 33, 0);
+    for ($i = 0; $i < 17; $i++) {
+        for ($j = 0; $j < 17; $j++) {
+            $t[$i + $j] += $a[$i] * $b[$j];
+        }
+    }
+    return xfr($t);
+}
+function xfms($a, $k) {
+    $t = array_fill(0, 17, 0);
+    for ($i = 0; $i < 17; $i++) $t[$i] = $a[$i] * $k;
+    return xfr($t);
+}
+function xfi($a) {
+    $exp = xfp();
+    $exp[0] -= 2;
+    $r = xfo();
+    for ($t = 254; $t >= 0; $t--) {
+        $r = xfm($r, $r);
+        if ((($exp[(int) ($t / 15)] >> ($t % 15)) & 1) !== 0) {
+            $r = xfm($r, $a);
+        }
+    }
+    return $r;
+}
+function xfd($s) {
+    $e = xfz();
+    for ($i = 31; $i >= 0; $i--) {
+        $e = xfms($e, 256);
+        $e[0] += ord($s[$i]);
+        $e = xfr($e);
+    }
+    return $e;
+}
+function xfe($e) {
+    $out = '';
+    for ($i = 0; $i < 32; $i++) {
+        $out .= chr($e[0] % 256);
+        $rem = 0;
+        for ($j = 16; $j >= 0; $j--) {
+            $cur = $rem * 32768 + $e[$j];
+            $e[$j] = (int) ($cur / 256);
+            $rem = $cur - $e[$j] * 256;
+        }
+    }
+    return $out;
+}
+function xsc($sk, $u) {
+    $k = $sk;
+    $k[0] = chr(ord($k[0]) & 248);
+    $k[31] = chr((ord($k[31]) & 127) | 64);
+    $uu = $u;
+    $uu[31] = chr(ord($uu[31]) & 127);
+    $x1 = xfd($uu);
+    $x2 = xfo();
+    $z2 = xfz();
+    $x3 = $x1;
+    $z3 = xfo();
+    $swap = 0;
+    for ($t = 254; $t >= 0; $t--) {
+        $kt = (ord($k[$t >> 3]) >> ($t & 7)) & 1;
+        $swap ^= $kt;
+        if ($swap !== 0) {
+            $tmp = $x2; $x2 = $x3; $x3 = $tmp;
+            $tmp = $z2; $z2 = $z3; $z3 = $tmp;
+        }
+        $swap = $kt;
+        $A = xfa($x2, $z2);
+        $AA = xfm($A, $A);
+        $B = xfb($x2, $z2);
+        $BB = xfm($B, $B);
+        $E = xfb($AA, $BB);
+        $C = xfa($x3, $z3);
+        $D = xfb($x3, $z3);
+        $DA = xfm($D, $A);
+        $CB = xfm($C, $B);
+        $s = xfa($DA, $CB);
+        $x3 = xfm($s, $s);
+        $d = xfb($DA, $CB);
+        $z3 = xfm($x1, xfm($d, $d));
+        $x2 = xfm($AA, $BB);
+        $z2 = xfm($E, xfa($AA, xfms($E, 121665)));
+    }
+    if ($swap !== 0) {
+        $tmp = $x2; $x2 = $x3; $x3 = $tmp;
+        $tmp = $z2; $z2 = $z3; $z3 = $tmp;
+    }
+    return xfe(xfm($x2, xfi($z2)));
+}
+function x25519_pub($sk) {
+    $u = str_repeat("\0", 32);
+    $u[0] = chr(9);
+    return xsc($sk, $u);
+}
+function x25519_shared($sk, $pk) {
+    $z = xsc($sk, $pk);
+    if ($z === str_repeat("\0", 32)) return false;
+    return $z;
+}

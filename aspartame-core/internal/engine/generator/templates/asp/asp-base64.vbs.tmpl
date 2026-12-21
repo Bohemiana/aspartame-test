@@ -1,0 +1,59 @@
+' ---- Base64 decode only ----
+Const AS_B64T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+Function asB64Val(ch)
+  Dim p
+  p = InStr(1, AS_B64T, ch, 0)
+  If p = 0 Then
+    asB64Val = 0
+  Else
+    asB64Val = p - 1
+  End If
+End Function
+
+Function asB64Dec(txt)
+  Dim clean, i, ch, out, n, v1, v2, v3, v4
+  clean = ""
+  For i = 1 To Len(txt)
+    ch = Mid(txt, i, 1)
+    If ch <> " " And ch <> vbTab And ch <> vbCr And ch <> vbLf Then clean = clean & ch
+  Next
+  Do While Len(clean) > 0 And Right(clean, 1) = "="
+    clean = Left(clean, Len(clean) - 1)
+  Loop
+  out = "":n = Len(clean):i = 1
+  Do While i <= n
+    v1 = asB64Val(Mid(clean, i, 1)):v2 = 0:v3 = 0:v4 = 0
+    If i + 1 <= n Then v2 = asB64Val(Mid(clean, i + 1, 1))
+    If i + 2 <= n Then v3 = asB64Val(Mid(clean, i + 2, 1))
+    If i + 3 <= n Then v4 = asB64Val(Mid(clean, i + 3, 1))
+    out = out & ChrB(((v1 * 4) Or (v2 \ 16)) And 255)
+    If i + 2 <= n Then out = out & ChrB(((v2 * 16) Or (v3 \ 4)) And 255)
+    If i + 3 <= n Then out = out & ChrB(((v3 * 64) Or v4) And 255)
+    i = i + 4
+  Loop
+  asB64Dec = out
+End Function
+
+Function asB64Enc(b)
+  Dim n, i, out, c1, c2, c3
+  n = LenB(b):out = "":i = 1
+  Do While i <= n
+    c1 = AscB(MidB(b, i, 1)):c2 = 0:c3 = 0
+    If i + 1 <= n Then c2 = AscB(MidB(b, i + 1, 1))
+    If i + 2 <= n Then c3 = AscB(MidB(b, i + 2, 1))
+    out = out & Mid(AS_B64T, (c1 \ 4) + 1, 1):out = out & Mid(AS_B64T, ((c1 And 3) * 16 + (c2 \ 16)) + 1, 1)
+    If i + 1 <= n Then
+      out = out & Mid(AS_B64T, ((c2 And 15) * 4 + (c3 \ 64)) + 1, 1)
+    Else
+      out = out & "="
+    End If
+    If i + 2 <= n Then
+      out = out & Mid(AS_B64T, (c3 And 63) + 1, 1)
+    Else
+      out = out & "="
+    End If
+    i = i + 3
+  Loop
+  asB64Enc = out
+End Function

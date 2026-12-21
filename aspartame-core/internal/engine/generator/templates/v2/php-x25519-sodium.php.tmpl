@@ -1,0 +1,15 @@
+// X25519 sodium 实现（生成时选此核心的壳专用，目标 PHP >= 7.2）：
+// sodium 在 Linux 发行版是核心恒常编译，Windows 官方包需在 php.ini
+// 取消注释 extension=sodium。函数签名与纯 PHP 梯子版完全一致。
+if (!function_exists('sodium_crypto_scalarmult')) {
+    http_response_code(500);
+    exit('ASPARTAME_ERR_X25519_ENV:需要 sodium 扩展 (PHP>=7.2)，或改用纯PHP梯子版壳');
+}
+function x25519_pub($sk) {
+    return sodium_crypto_scalarmult_base($sk);
+}
+function x25519_shared($sk, $pk) {
+    $z = @sodium_crypto_scalarmult($sk, $pk);
+    if (!is_string($z) || $z === str_repeat("\0", 32)) return false;
+    return $z;
+}

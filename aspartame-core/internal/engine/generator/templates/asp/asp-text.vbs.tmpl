@@ -1,0 +1,9 @@
+' Byte string (ChrB) -> VBScript string for Execute.
+Function asText(bytes)
+  Dim i, s
+  s = ""
+  For i = 1 To LenB(bytes)
+    s = s & Chr(AscB(MidB(bytes, i, 1)))
+  Next
+  asText = s
+End Function

@@ -1,0 +1,5 @@
+static final String JCM="native";
+static final int KS=32;
+static byte[] RB(int n){byte[] b=new byte[n];R.nextBytes(b);return b;}
+static String B64(byte[] d){return java.util.Base64.getEncoder().encodeToString(d);}
+static byte[] UB(String s){return java.util.Base64.getMimeDecoder().decode(s);}

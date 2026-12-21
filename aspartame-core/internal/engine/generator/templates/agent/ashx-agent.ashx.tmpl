@@ -1,0 +1,40 @@
+<%@ WebHandler Language="C#" %>
+<%@ Import Namespace="System" %>
+<%@ Import Namespace="System.IO" %>
+<%@ Import Namespace="System.Text" %>
+<%@ Import Namespace="System.Net" %>
+<%@ Import Namespace="System.Net.Sockets" %>
+<%@ Import Namespace="System.Security.Cryptography" %>
+<%@ Import Namespace="System.Collections.Generic" %>
+<%@ Import Namespace="System.Threading" %>
+<%@ Import Namespace="System.Web" %>
+<script runat="server">
+/*
+ * Aspartame Agent Protocol v2 (AAP/2) -- ASHX backend.
+ * See dotnet-core.cs.tmpl for the protocol and design notes; that file is
+ * inlined verbatim below so this handler is a single self-contained upload.
+ *
+ * A .ashx needs a class implementing IHttpHandler.  Declaring it in a
+ * <script runat="server"> block is not enough on its own, so the handler is
+ * defined here as a plain class over the inlined core.
+ */
+{{DOTNET_CORE}}
+
+public class AapHandler : IHttpHandler
+{
+    public bool IsReusable { get { return false; } }
+
+    public void ProcessRequest(HttpContext context)
+    {
+        if (context.Request.HttpMethod == "GET" && context.Request.ContentLength <= 0)
+        {
+            context.Response.ContentType = "text/plain";
+            context.Response.Write("aspartame agent");
+            return;
+        }
+        string outp = Aap.Handle(context, "ashx");
+        context.Response.ContentType = "application/octet-stream";
+        context.Response.Write(outp);
+    }
+}
+</script>

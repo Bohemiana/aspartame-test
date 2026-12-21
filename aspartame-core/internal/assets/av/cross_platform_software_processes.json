@@ -1,0 +1,300 @@
+{
+  "windows": {
+    "服务宿主": {
+      "en": "Service Host",
+      "cat": "sys",
+      "color": "none",
+      "processes": [
+        "svchost.exe",
+        "taskhostw.exe",
+        "taskhost.exe",
+        "sc.exe"
+      ]
+    },
+    "资源管理": {
+      "en": "Explorer",
+      "cat": "sys",
+      "color": "none",
+      "processes": [
+        "explorer.exe",
+        "sihost.exe"
+      ]
+    },
+    "Xshell": {
+      "en": "Xshell",
+      "cat": "dev",
+      "color": "yellow",
+      "processes": [
+        "Xshell.exe",
+        "XshellCore.exe",
+        "XshellLanguage.exe",
+        "CrashReport.exe"
+      ]
+    },
+    "FileZilla": {
+      "en": "FileZilla",
+      "cat": "tool",
+      "color": "yellow",
+      "processes": [
+        "filezilla.exe",
+        "fzputtygen.exe",
+        "fzsftp.exe",
+        "FileZilla server.exe"
+      ]
+    },
+    "向日葵": {
+      "en": "Sunlogin",
+      "cat": "tool",
+      "color": "blue",
+      "processes": [
+        "SunloginClient.exe",
+        "SunloginService.exe",
+        "SunloginRemoteControl.exe",
+        "SunloginEnterprise.exe",
+        "AweSun.exe",
+        "AweSun_daemon.exe"
+      ]
+    },
+    "ToDesk": {
+      "en": "ToDesk",
+      "cat": "tool",
+      "color": "blue",
+      "processes": [
+        "ToDesk.exe",
+        "ToDesk_Service.exe",
+        "ToDesk_Session.exe",
+        "ToDesk_Render.exe"
+      ]
+    },
+    "远程桌面": {
+      "en": "RDP Client",
+      "cat": "tool",
+      "color": "blue",
+      "processes": [
+        "mstsc.exe",
+        "mstscax.dll"
+      ]
+    },
+    "谷歌浏览器": {
+      "en": "Chrome",
+      "cat": "browser",
+      "color": "none",
+      "processes": [
+        "chrome.exe",
+        "chrome_proxy.exe",
+        "nacl64.exe"
+      ]
+    },
+    "火绒安全": {
+      "en": "Huorong",
+      "cat": "sec",
+      "color": "none",
+      "processes": [
+        "HipsMain.exe",
+        "HipsDaemon.exe",
+        "HipsLog.exe",
+        "usysdiag.exe",
+        "HipsTray.exe"
+      ]
+    },
+    "MobaXterm": {
+      "en": "MobaXterm",
+      "cat": "dev",
+      "color": "yellow",
+      "processes": [
+        "MobaXterm.exe",
+        "MobaXterm_Personal.exe"
+      ]
+    },
+    "WinSCP": {
+      "en": "WinSCP",
+      "cat": "tool",
+      "color": "yellow",
+      "processes": [
+        "WinSCP.exe",
+        "WinSCP-SFTP.exe"
+      ]
+    },
+    "Putty": {
+      "en": "Putty",
+      "cat": "tool",
+      "color": "yellow",
+      "processes": [
+        "putty.exe",
+        "pscp.exe",
+        "psftp.exe",
+        "plink.exe"
+      ]
+    },
+    "SecureCRT": {
+      "en": "SecureCRT",
+      "cat": "dev",
+      "color": "yellow",
+      "processes": [
+        "SecureCRT.exe",
+        "SecureFX.exe"
+      ]
+    },
+    "TeamViewer": {
+      "en": "TeamViewer",
+      "cat": "tool",
+      "color": "blue",
+      "processes": [
+        "TeamViewer.exe",
+        "TeamViewer_Service.exe",
+        "TVcontrol.exe"
+      ]
+    },
+    "AnyDesk": {
+      "en": "AnyDesk",
+      "cat": "tool",
+      "color": "blue",
+      "processes": [
+        "AnyDesk.exe"
+      ]
+    },
+    "RustDesk": {
+      "en": "RustDesk",
+      "cat": "tool",
+      "color": "blue",
+      "processes": [
+        "rustdesk.exe"
+      ]
+    },
+    "微信": {
+      "en": "WeChat",
+      "cat": "im",
+      "color": "none",
+      "processes": [
+        "WeChat.exe",
+        "WeChatAppEx.exe",
+        "WeChatWeb.exe"
+      ]
+    },
+    "腾讯QQ": {
+      "en": "Tencent QQ",
+      "cat": "im",
+      "color": "none",
+      "processes": [
+        "QQ.exe",
+        "TXPlatform.exe",
+        "QQProtect.exe"
+      ]
+    },
+    "钉钉": {
+      "en": "DingTalk",
+      "cat": "im",
+      "color": "none",
+      "processes": [
+        "DingTalk.exe",
+        "DingTalkUpdater.exe"
+      ]
+    },
+    "飞书": {
+      "en": "Feishu",
+      "cat": "im",
+      "color": "none",
+      "processes": [
+        "Feishu.exe",
+        "FeishuMain.exe"
+      ]
+    },
+    "WPS办公": {
+      "en": "WPS Office",
+      "cat": "office",
+      "color": "none",
+      "processes": [
+        "wps.exe",
+        "wpp.exe",
+        "et.exe",
+        "wpscloudsvr.exe"
+      ]
+    },
+    "微软Word": {
+      "en": "Word",
+      "cat": "office",
+      "color": "none",
+      "processes": [
+        "WINWORD.EXE"
+      ]
+    },
+    "微软Excel": {
+      "en": "Excel",
+      "cat": "office",
+      "color": "none",
+      "processes": [
+        "EXCEL.EXE"
+      ]
+    },
+    "代码编辑": {
+      "en": "VS Code",
+      "cat": "dev",
+      "color": "none",
+      "processes": [
+        "Code.exe"
+      ]
+    }
+
+  },
+  "linux": {
+    "SSH服务": {
+      "en": "sshd",
+      "cat": "net",
+      "color": "yellow",
+      "processes": [
+        "sshd",
+        "ssh-agent",
+        "ssh"
+      ]
+    },
+    "FTP服务": {
+      "en": "vsftpd",
+      "cat": "net",
+      "color": "yellow",
+      "processes": [
+        "vsftpd",
+        "pure-ftpd",
+        "proftpd"
+      ]
+    },
+    "Docker": {
+      "en": "Docker",
+      "cat": "devops",
+      "color": "none",
+      "processes": [
+        "dockerd",
+        "containerd",
+        "docker-proxy",
+        "runc"
+      ]
+    },
+    "系统根进程": {
+      "en": "systemd",
+      "cat": "sys",
+      "color": "none",
+      "processes": [
+        "systemd",
+        "init",
+        "systemd-journald"
+      ]
+    },
+    "VNC服务": {
+      "en": "VNC Server",
+      "cat": "net",
+      "color": "blue",
+      "processes": [
+        "Xvnc",
+        "vncserver"
+      ]
+    },
+    "XRDP远程": {
+      "en": "XRDP",
+      "cat": "net",
+      "color": "blue",
+      "processes": [
+        "xrdp",
+        "xrdp-chansrv"
+      ]
+    }
+  }
+}

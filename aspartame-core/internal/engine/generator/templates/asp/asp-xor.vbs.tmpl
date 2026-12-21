@@ -1,0 +1,17 @@
+' ---- XOR (symmetric; key is a byte string set by the shell) ----
+Dim asXorKey
+
+Function asXor(bytes)
+  Dim i, n, s, k
+  n = LenB(asXorKey)
+  If n = 0 Then
+    asXor = bytes
+    Exit Function
+  End If
+  s = ""
+  For i = 1 To LenB(bytes)
+    k = AscB(MidB(asXorKey, ((i - 1) Mod n) + 1, 1))
+    s = s & ChrB(AscB(MidB(bytes, i, 1)) Xor k)
+  Next
+  asXor = s
+End Function

@@ -1,0 +1,834 @@
+[[if .Variant]]' ================= Aspartame classic-ASP crypto core (MAGIC_XOR + X25519 re-root) ================='
+' SHA-256 / HMAC-SHA256 / HMAC keystream / base64 / random bytes / X25519.
+' No AES, no big-number math: MAGIC_XOR ASP re-roots via X25519 ephemeral DH
+[[else]]' ================= Aspartame classic-ASP crypto core (MAGIC + X25519 re-root) =================
+'
+' SHA-256 / HMAC-SHA256 / AES-256-CTR / base64 / random bytes / X25519.
+'
+' No big-number exponentiation: Classic ASP re-roots via X25519 ephemeral DH
+[[end]]' (shared classic-ASP crypto core);
+[[if .Variant]]' the session chain value itself lives only in the Application object.
+
+[[else]]' the session chain value lives only in the Application object.
+'
+' ---- byte string primitives ----
+[[end]]' ---- byte string primitives ----
+Function crZeros(n)
+  Dim i, s
+  s = ""
+  For i = 1 To n
+    s = s & ChrB(0)
+  Next
+  crZeros = s
+End Function
+Function crAscii(txt)          ' ASCII (all chars < 128) -> byte string
+  Dim i, s
+  s = ""
+  For i = 1 To Len(txt)
+    s = s & ChrB(Asc(Mid(txt, i, 1)) And 255)
+  Next
+  crAscii = s
+End Function
+Function crFromAscii(bytes)    ' byte string -> ASCII text
+  Dim i, s
+  s = ""
+  For i = 1 To LenB(bytes)
+    s = s & Chr(AscB(MidB(bytes, i, 1)))
+  Next
+  crFromAscii = s
+End Function
+Function crHex(bytes)
+  Dim i, h, b
+  h = ""
+  For i = 1 To LenB(bytes)
+    b = AscB(MidB(bytes, i, 1))
+    h = h & Right("0" & Hex(b), 2)
+  Next
+  crHex = LCase(h)
+End Function
+Function crFromHex(h)
+  Dim i, s
+  s = ""
+  For i = 1 To Len(h) Step 2
+    s = s & ChrB(CLng("&H" & Mid(h, i, 2)))
+  Next
+  crFromHex = s
+End Function
+Function crEq(a, b)            ' constant-time-ish compare (byte strings only)
+  Dim i, diff, n
+  n = LenB(a)
+  If n <> LenB(b) Then
+    crEq = False
+    Exit Function
+  End If
+  diff = 0
+  For i = 1 To n
+    diff = diff Or (AscB(MidB(a, i, 1)) Xor AscB(MidB(b, i, 1)))
+  Next
+  crEq = (diff = 0)
+End Function
+
+' ---- base64 ----
+Const CR_B64T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+Function crB64Enc(b)
+  Dim n, i, out, c1, c2, c3
+  n = LenB(b)
+  out = ""
+  i = 1
+  Do While i <= n
+    c1 = AscB(MidB(b, i, 1))
+    c2 = 0 : c3 = 0
+    If i + 1 <= n Then c2 = AscB(MidB(b, i + 1, 1))
+    If i + 2 <= n Then c3 = AscB(MidB(b, i + 2, 1))
+    out = out & Mid(CR_B64T, (c1 \ 4) + 1, 1)
+    out = out & Mid(CR_B64T, ((c1 And 3) * 16 + (c2 \ 16)) + 1, 1)
+    If i + 1 <= n Then
+      out = out & Mid(CR_B64T, ((c2 And 15) * 4 + (c3 \ 64)) + 1, 1)
+    Else
+      out = out & "="
+    End If
+    If i + 2 <= n Then
+      out = out & Mid(CR_B64T, (c3 And 63) + 1, 1)
+    Else
+      out = out & "="
+    End If
+    i = i + 3
+  Loop
+  crB64Enc = out
+End Function
+Function crB64Val(ch)
+  Dim p
+  p = InStr(1, CR_B64T, ch, 0)   ' binary compare: 'j' must not match 'J'
+  If p = 0 Then
+    crB64Val = 0
+  Else
+    crB64Val = p - 1
+  End If
+End Function
+Function crB64Dec(txt)
+  Dim clean, i, ch, out, n, v1, v2, v3, v4, filtered
+  clean = txt
+  If InStr(clean, " ") > 0 Or InStr(clean, vbTab) > 0 Or InStr(clean, vbCr) > 0 Or InStr(clean, vbLf) > 0 Then
+    filtered = ""
+    For i = 1 To Len(txt)
+      ch = Mid(txt, i, 1)
+      If ch <> " " And ch <> vbTab And ch <> vbCr And ch <> vbLf Then filtered = filtered & ch
+    Next
+    clean = filtered
+  End If
+  ' strip padding
+  Do While Len(clean) > 0 And Right(clean, 1) = "="
+    clean = Left(clean, Len(clean) - 1)
+  Loop
+  out = ""
+  n = Len(clean)
+  i = 1
+  Do While i <= n
+    v1 = crB64Val(Mid(clean, i, 1))
+    v2 = 0 : v3 = 0 : v4 = 0
+    If i + 1 <= n Then v2 = crB64Val(Mid(clean, i + 1, 1))
+    If i + 2 <= n Then v3 = crB64Val(Mid(clean, i + 2, 1))
+    If i + 3 <= n Then v4 = crB64Val(Mid(clean, i + 3, 1))
+    out = out & ChrB(((v1 * 4) Or (v2 \ 16)) And 255)
+    If i + 2 <= n Then out = out & ChrB(((v2 * 16) Or (v3 \ 4)) And 255)
+    If i + 3 <= n Then out = out & ChrB(((v3 * 64) Or v4) And 255)
+    i = i + 4
+  Loop
+  crB64Dec = out
+End Function
+
+' ---- SHA-256 (inlined 32-bit ops; VBScript has no unsigned 32-bit
+' integers, so words are signed Longs and adds/rotates use inlined
+' Double math instead of per-round helper calls) ----
+Dim CR_KV(63)
+Function crSha256(msg)
+  Dim h0, h1, h2, h3, h4, h5, h6, h7
+  Dim ml, zeros, msgp, off
+  Dim w(63)
+  Dim a, b, c, d, e, f, g, h, t1, t2, s0, s1, chv, maj, i
+  Dim uu, sh, rv, ra, rb, rc, sv, xw
+  If CR_KV(0) = 0 Then
+    Dim ks, j
+    ks = "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5" & _
+         "d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174" & _
+         "e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da" & _
+         "983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967" & _
+         "27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85" & _
+         "a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070" & _
+         "19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3" & _
+         "748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2"
+    For j = 0 To 63
+      CR_KV(j) = CLng("&H" & Mid(ks, j * 8 + 1, 8))
+    Next
+  End If
+  h0 = &H6A09E667 : h1 = &HBB67AE85 : h2 = &H3C6EF372 : h3 = &HA54FF53A
+  h4 = &H510E527F : h5 = &H9B05688C : h6 = &H1F83D9AB : h7 = &H5BE0CD19
+  ml = LenB(msg)
+  zeros = (56 - ((ml + 1) Mod 64) + 64) Mod 64
+  msgp = msg & ChrB(&H80) & crZeros(zeros)
+  msgp = msgp & crU32Bytes(Fix(CDbl(ml) * 8 / 4294967296))
+  msgp = msgp & crU32Bytes(CDbl(ml) * 8 - Fix(CDbl(ml) * 8 / 4294967296) * 4294967296)
+  For off = 0 To LenB(msgp) - 1 Step 64
+    For i = 0 To 15
+      uu = CDbl(AscB(MidB(msgp, off + i * 4 + 1, 1))) * 16777216 + CDbl(AscB(MidB(msgp, off + i * 4 + 2, 1))) * 65536 + CDbl(AscB(MidB(msgp, off + i * 4 + 3, 1))) * 256 + CDbl(AscB(MidB(msgp, off + i * 4 + 4, 1)))
+      If uu >= 2147483648 Then uu = uu - 4294967296
+      w(i) = CLng(uu)
+    Next
+    For i = 16 To 63
+      xw = w(i - 15)
+      uu = CDbl(xw)
+      If uu < 0 Then uu = uu + 4294967296
+      sh = Fix(uu / 128): rv = sh + (uu - sh * 128) * 33554432
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            ra = CLng(rv)
+      sh = Fix(uu / 262144): rv = sh + (uu - sh * 262144) * 16384
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            rb = CLng(rv)
+      rc = CLng(Fix(uu / 8))
+      s0 = ra Xor rb Xor rc
+      xw = w(i - 2)
+      uu = CDbl(xw)
+      If uu < 0 Then uu = uu + 4294967296
+      sh = Fix(uu / 131072): rv = sh + (uu - sh * 131072) * 32768
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            ra = CLng(rv)
+      sh = Fix(uu / 524288): rv = sh + (uu - sh * 524288) * 8192
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            rb = CLng(rv)
+      rc = CLng(Fix(uu / 1024))
+      s1 = ra Xor rb Xor rc
+      sv = CDbl(w(i - 16)) + CDbl(s0) + CDbl(w(i - 7)) + CDbl(s1)
+      sv = sv - Fix(sv / 4294967296) * 4294967296
+            If sv >= 2147483648 Then sv = sv - 4294967296
+            If sv < -2147483648 Then sv = sv + 4294967296
+      w(i) = CLng(sv)
+    Next
+    a = h0 : b = h1 : c = h2 : d = h3 : e = h4 : f = h5 : g = h6 : h = h7
+    For i = 0 To 63
+      uu = CDbl(e)
+      If uu < 0 Then uu = uu + 4294967296
+      sh = Fix(uu / 64): rv = sh + (uu - sh * 64) * 67108864
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            ra = CLng(rv)
+      sh = Fix(uu / 2048): rv = sh + (uu - sh * 2048) * 2097152
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            rb = CLng(rv)
+      sh = Fix(uu / 33554432): rv = sh + (uu - sh * 33554432) * 128
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            rc = CLng(rv)
+      s1 = ra Xor rb Xor rc
+      chv = ((e And f) Xor ((Not e) And g))
+      sv = CDbl(h) + CDbl(s1) + CDbl(chv) + CDbl(CR_KV(i)) + CDbl(w(i))
+      sv = sv - Fix(sv / 4294967296) * 4294967296
+            If sv >= 2147483648 Then sv = sv - 4294967296
+            If sv < -2147483648 Then sv = sv + 4294967296
+      t1 = CLng(sv)
+      uu = CDbl(a)
+      If uu < 0 Then uu = uu + 4294967296
+      sh = Fix(uu / 4): rv = sh + (uu - sh * 4) * 1073741824
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            ra = CLng(rv)
+      sh = Fix(uu / 8192): rv = sh + (uu - sh * 8192) * 524288
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            rb = CLng(rv)
+      sh = Fix(uu / 4194304): rv = sh + (uu - sh * 4194304) * 1024
+            If rv >= 2147483648 Then rv = rv - 4294967296
+            rc = CLng(rv)
+      s0 = ra Xor rb Xor rc
+      maj = ((a And b) Xor (a And c) Xor (b And c))
+      sv = CDbl(s0) + CDbl(maj)
+      sv = sv - Fix(sv / 4294967296) * 4294967296
+            If sv >= 2147483648 Then sv = sv - 4294967296
+            If sv < -2147483648 Then sv = sv + 4294967296
+      t2 = CLng(sv)
+      h = g : g = f : f = e
+      sv = CDbl(d) + CDbl(t1)
+      sv = sv - Fix(sv / 4294967296) * 4294967296
+            If sv >= 2147483648 Then sv = sv - 4294967296
+            If sv < -2147483648 Then sv = sv + 4294967296
+      e = CLng(sv)
+      d = c : c = b : b = a
+      sv = CDbl(t1) + CDbl(t2)
+      sv = sv - Fix(sv / 4294967296) * 4294967296
+            If sv >= 2147483648 Then sv = sv - 4294967296
+            If sv < -2147483648 Then sv = sv + 4294967296
+      a = CLng(sv)
+    Next
+    sv = CDbl(h0) + CDbl(a)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h0 = CLng(sv)
+    sv = CDbl(h1) + CDbl(b)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h1 = CLng(sv)
+    sv = CDbl(h2) + CDbl(c)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h2 = CLng(sv)
+    sv = CDbl(h3) + CDbl(d)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h3 = CLng(sv)
+    sv = CDbl(h4) + CDbl(e)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h4 = CLng(sv)
+    sv = CDbl(h5) + CDbl(f)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h5 = CLng(sv)
+    sv = CDbl(h6) + CDbl(g)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h6 = CLng(sv)
+    sv = CDbl(h7) + CDbl(h)
+    sv = sv - Fix(sv / 4294967296) * 4294967296
+          If sv >= 2147483648 Then sv = sv - 4294967296
+          If sv < -2147483648 Then sv = sv + 4294967296
+    h7 = CLng(sv)
+  Next
+  crSha256 = crU32Bytes(h0) & crU32Bytes(h1) & crU32Bytes(h2) & crU32Bytes(h3) & _
+             crU32Bytes(h4) & crU32Bytes(h5) & crU32Bytes(h6) & crU32Bytes(h7)
+End Function
+Function crU32Bytes(w)
+  Dim u, b0, b1, b2, b3
+  u = CDbl(w)
+  If u < 0 Then u = u + 4294967296
+  b0 = Fix(u / 16777216) : u = u - b0 * 16777216
+  b1 = Fix(u / 65536) : u = u - b1 * 65536
+  b2 = Fix(u / 256) : b3 = u - b2 * 256
+  crU32Bytes = ChrB(b0) & ChrB(b1) & ChrB(b2) & ChrB(b3)
+End Function
+
+' ---- HMAC-SHA256 ----
+Function crHmacSha256(key, data)
+  Dim k, i, ipad, opad, inner
+  k = key
+  If LenB(k) > 64 Then k = crSha256(k)
+  If LenB(k) < 64 Then k = k & crZeros(64 - LenB(k))
+  ipad = ""
+  opad = ""
+  For i = 1 To 64
+    ipad = ipad & ChrB((AscB(MidB(k, i, 1)) Xor &H36) And 255)
+    opad = opad & ChrB((AscB(MidB(k, i, 1)) Xor &H5C) And 255)
+  Next
+  inner = crSha256(ipad & data)
+  crHmacSha256 = crSha256(opad & inner)
+End Function
+[[if .Variant]]' ---- MAGIC_XOR keystream: KS_i = HMAC(K, nonce || be32(i)), 32 bytes per block ----
+Function crKs(key, nonce, data)
+  Dim n, i, off, c, pfx, ks, out, buf
+[[else]]' ---- AES-256-CTR ----
+Dim CR_SBOXF
+CR_SBOXF = "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0" & _
+                  "b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b275" & _
+                  "09832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cf" & _
+                  "d0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2" & _
+                  "cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdb" & _
+                  "e0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08" & _
+                  "ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9e" & _
+                  "e1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16"
+
+Dim gAesReady, gSB(255), gRK(239)
+
+Function crXt(b)
+  crXt = ((b + b) Xor (((b And 128) \ 128) * 27)) And 255
+End Function
+
+Sub crAesInit()
+  Dim s, i
+  If gAesReady Then Exit Sub
+  s = crFromHex(CR_SBOXF)
+  For i = 0 To 255
+    gSB(i) = AscB(MidB(s, i + 1, 1))
+  Next
+  gAesReady = True
+End Sub
+
+Sub crAesKeyExpand(key)
+  Dim W(59, 3), i, j, t(3), rcon, tv
+  crAesInit
+  For i = 0 To 7
+    For j = 0 To 3
+      W(i, j) = AscB(MidB(key, i * 4 + j + 1, 1))
+    Next
+  Next
+  rcon = 1
+  For i = 8 To 59
+    For j = 0 To 3
+      t(j) = W(i - 1, j)
+    Next
+    If (i Mod 8) = 0 Then
+      tv = t(0)
+      t(0) = gSB(t(1)) Xor rcon
+      t(1) = gSB(t(2))
+      t(2) = gSB(t(3))
+      t(3) = gSB(tv)
+      rcon = crXt(rcon)
+    ElseIf (i Mod 8) = 4 Then
+      For j = 0 To 3
+        t(j) = gSB(t(j))
+      Next
+    End If
+    For j = 0 To 3
+      W(i, j) = W(i - 8, j) Xor t(j)
+    Next
+  Next
+  For i = 0 To 59
+    For j = 0 To 3
+      gRK(i * 4 + j) = W(i, j)
+    Next
+  Next
+End Sub
+
+' state is a 16-element Long array (column-major, st(4c+r)); encrypted in place
+Sub crAesEncBlock(st)
+  Dim r, c, k, i, t(15), a0, a1, a2, a3, b0, b1, b2, b3
+  For i = 0 To 15
+    st(i) = st(i) Xor gRK(i)
+  Next
+  For r = 1 To 13
+    For c = 0 To 3
+      For k = 0 To 3
+        t(k + 4 * c) = gSB(st(k + 4 * ((c + k) Mod 4)))
+      Next
+    Next
+    For c = 0 To 3
+      a0 = t(4 * c) : a1 = t(4 * c + 1) : a2 = t(4 * c + 2) : a3 = t(4 * c + 3)
+      b0 = ((a0 + a0) Xor (((a0 And 128) \ 128) * 27)) And 255
+      b1 = ((a1 + a1) Xor (((a1 And 128) \ 128) * 27)) And 255
+      b2 = ((a2 + a2) Xor (((a2 And 128) \ 128) * 27)) And 255
+      b3 = ((a3 + a3) Xor (((a3 And 128) \ 128) * 27)) And 255
+      st(4 * c) = b0 Xor b1 Xor a1 Xor a2 Xor a3
+      st(4 * c + 1) = a0 Xor b1 Xor b2 Xor a2 Xor a3
+      st(4 * c + 2) = a0 Xor a1 Xor b2 Xor b3 Xor a3
+      st(4 * c + 3) = b0 Xor a0 Xor a1 Xor a2 Xor b3
+    Next
+    For i = 0 To 15
+      st(i) = st(i) Xor gRK(r * 16 + i)
+    Next
+  Next
+  For c = 0 To 3
+    For k = 0 To 3
+      t(k + 4 * c) = gSB(st(k + 4 * ((c + k) Mod 4)))
+    Next
+  Next
+  For i = 0 To 15
+    st(i) = t(i) Xor gRK(224 + i)
+  Next
+End Sub
+
+' AES-256-CTR with a full 16-byte big-endian counter (Go cipher.NewCTR semantics)
+' NOTE: Join() must not be used here ??it re-wraps the result as a Unicode string and
+' breaks byte-string semantics (LenB/MidB). Chunked "&" keeps it a byte string.
+Function crAesCtr(key, iv, data)
+  Dim ctr(15), st(15), blocks, i, off, n, k, out, buf, piece, lim, j
+  crAesKeyExpand key
+  For i = 0 To 15
+    ctr(i) = AscB(MidB(iv, i + 1, 1))
+  Next
+[[end]]  n = LenB(data)
+[[if .Variant]][[else]]  If n = 0 Then
+    crAesCtr = ""
+    Exit Function
+  End If
+  blocks = (n + 15) \ 16
+[[end]]  out = ""
+  buf = ""
+[[if .Variant]]  For off = 0 To n - 1 Step 32
+    c = off \ 32
+    pfx = nonce & ChrB((c \ 16777216) And 255) & ChrB((c \ 65536) And 255) & ChrB((c \ 256) And 255) & ChrB(c And 255)
+    ks = crHmacSha256(key, pfx)
+    For i = 0 To 31
+      If off + i >= n Then Exit For
+      buf = buf & ChrB(AscB(MidB(data, off + i + 1, 1)) Xor AscB(MidB(ks, i + 1, 1)))
+[[else]]  For k = 0 To blocks - 1
+    For j = 0 To 15
+      st(j) = ctr(j)
+[[end]]    Next
+[[if .Variant]][[else]]    crAesEncBlock st
+    off = k * 16
+    lim = 15
+    If n - off - 1 < 15 Then lim = n - off - 1
+    piece = ""
+    For i = 0 To lim
+      piece = piece & ChrB(AscB(MidB(data, off + i + 1, 1)) Xor st(i))
+    Next
+    buf = buf & piece
+[[end]]    If LenB(buf) >= 1024 Then
+      out = out & buf
+      buf = ""
+    End If
+[[if .Variant]][[else]]    For i = 15 To 0 Step -1
+      ctr(i) = ctr(i) + 1
+      If ctr(i) < 256 Then Exit For
+      ctr(i) = 0
+    Next
+[[end]]  Next
+[[if .Variant]]  crKs = out & buf
+[[else]]  crAesCtr = out & buf
+[[end]]End Function
+[[if .Variant]][[else]]
+[[end]]' ---- random bytes (GUID harvesting; Scriptlet.TypeLib is CoCreateGuid-backed) ----
+Function crRandom(n)
+  Dim out, hexs, tl, g, i, ch, guard
+  hexs = ""
+  guard = 0
+  On Error Resume Next
+  Set tl = CreateObject("Scriptlet.TypeLib")
+  On Error Goto 0
+  Do While Len(hexs) < n * 2 And guard < 4096
+    guard = guard + 1
+    On Error Resume Next
+    g = ""
+    g = tl.GUID
+    Err.Clear
+    On Error Goto 0
+    For i = 1 To Len(g)
+      ch = Mid(g, i, 1)
+      If InStr("0123456789abcdefABCDEF", ch) > 0 Then hexs = hexs & ch
+    Next
+  Loop
+  Set tl = Nothing
+  If Len(hexs) < n * 2 Then
+    Dim t
+    t = crSha256(crAscii("seed:" & CStr(Timer) & ":" & CStr(Int(Rnd * 1E9))))
+    Do While Len(hexs) < n * 2
+      hexs = hexs & crHex(t)
+      t = crSha256(t)
+    Loop
+  End If
+  out = ""
+  For i = 1 To n * 2 Step 2
+    out = out & ChrB(CLng("&H" & Mid(hexs, i, 2)))
+  Next
+  crRandom = out
+End Function
+
+' ---- X25519 (Curve25519, RFC 7748) ----
+' ==== X25519 (Curve25519, RFC 7748) ====
+' Field elements are 16 limbs of 16 bits (little-endian, value < 2^256), held as
+' VBScript arrays of Variants. Limb products are computed in Double: a product
+' needs 32 bits and at most 16 are accumulated (< 2^53). Values may sit loosely
+' in [0, 2^256); only xToBytes forces the canonical range.
+'
+' The ladder is the standard Montgomery ladder with a branch-free conditional
+' swap, so the same sequence of operations runs for every secret bit. VBScript
+' cannot promise constant time, but the frame does not branch on the scalar.
+'
+' Handshake cost here is two Montgomery ladders (server pub + shared secret) and
+' one batched inversion, i.e. no 256-bit point additions and no precompute table:
+' roughly a third of the arithmetic of the old P-256 code in this file.
+
+Dim gXReady, gXP(15), gXP2(15), gXPow2(7)
+
+Sub xInit()
+  Dim i
+  If gXReady Then Exit Sub
+  gXP(0) = 65517
+  gXP2(0) = 65498
+  For i = 1 To 15
+    gXP(i) = 65535
+    gXP2(i) = 65535
+  Next
+  gXP(15) = 32767
+  gXPow2(0) = 1 : gXPow2(1) = 2 : gXPow2(2) = 4 : gXPow2(3) = 8
+  gXPow2(4) = 16 : gXPow2(5) = 32 : gXPow2(6) = 64 : gXPow2(7) = 128
+  gXReady = True
+End Sub
+
+Function xZero()
+  Dim a(15), i
+  For i = 0 To 15 : a(i) = 0 : Next
+  xZero = a
+End Function
+
+Function xOne()
+  Dim a(15), i
+  For i = 0 To 15 : a(i) = 0 : Next
+  a(0) = 1
+  xOne = a
+End Function
+
+' 16-bit limbs, little-endian
+Function xFromBytes(b)
+  Dim a(15), i
+  For i = 0 To 15 : a(i) = AscB(MidB(b, 2 * i + 1, 1)) + 256 * AscB(MidB(b, 2 * i + 2, 1)) : Next
+  xFromBytes = a
+End Function
+
+' canonical (< p) little-endian 32-byte string
+Function xToBytes(a)
+  Dim t, i, out
+  xInit
+  t = xCondSubP(xCondSubP(a))
+  out = ""
+  For i = 0 To 15 : out = out & ChrB(t(i) - Fix(t(i) / 256) * 256) & ChrB(Fix(t(i) / 256)) : Next
+  xToBytes = out
+End Function
+
+' fold an overflow carry of 2^256 = 38 (mod p) back into the low limbs
+Sub xCarryFold(t, c)
+  Dim i, s, u, guard
+  guard = 0
+  Do While c <> 0
+    guard = guard + 1
+    If guard > 8 Then Exit Do
+    s = t(0) + 38 * c
+    t(0) = s - Fix(s / 65536) * 65536
+    c = Fix(s / 65536)
+    i = 1
+    Do While c <> 0 And i < 16
+      u = t(i) + c
+      t(i) = u - Fix(u / 65536) * 65536
+      c = Fix(u / 65536)
+      i = i + 1
+    Loop
+  Loop
+End Sub
+
+Function xAdd(a, b)
+  Dim t, i, s, c
+  t = xZero()
+  c = 0
+  For i = 0 To 15
+    s = a(i) + b(i) + c
+    t(i) = s - Fix(s / 65536) * 65536
+    c = Fix(s / 65536)
+  Next
+  xCarryFold t, c
+  xAdd = t
+End Function
+
+' a - b, adding 2p when it would go negative (result stays < p + small)
+Function xSub(a, b)
+  Dim t, i, s, br, c
+  xInit
+  t = xZero()
+  br = 0
+  For i = 0 To 15
+    s = a(i) - b(i) - br
+    If s < 0 Then
+      s = s + 65536
+      br = 1
+    Else
+      br = 0
+    End If
+    t(i) = s
+  Next
+  If br <> 0 Then
+    c = 0
+    For i = 0 To 15
+      s = t(i) + gXP2(i) + c
+      t(i) = s - Fix(s / 65536) * 65536
+      c = Fix(s / 65536)
+    Next
+  End If
+  xSub = t
+End Function
+
+' 32 raw limb sums -> value mod p (inputs are Double, each < 16*2^32)
+Function xReduce32(acc)
+  Dim t(15), i, s, c
+  For i = 0 To 15 : t(i) = acc(i) + 38 * acc(i + 16) : Next
+  c = 0
+  For i = 0 To 15
+    s = t(i) + c
+    t(i) = s - Fix(s / 65536) * 65536
+    c = Fix(s / 65536)
+  Next
+  xCarryFold t, c
+  xReduce32 = t
+End Function
+
+Function xMul(a, b)
+  Dim acc(31), i, j, ai, bj
+  For i = 0 To 31 : acc(i) = 0 : Next
+  For i = 0 To 15
+    ai = a(i)
+    If ai <> 0 Then
+      ai = CDbl(ai)
+      For j = 0 To 15
+        bj = b(j)
+        If bj <> 0 Then acc(i + j) = acc(i + j) + ai * CDbl(bj)
+      Next
+    End If
+  Next
+  xMul = xReduce32(acc)
+End Function
+
+' symmetric squaring: half the limb products of xMul(a, a)
+Function xSqr(a)
+  Dim acc(31), i, j, ai
+  For i = 0 To 31 : acc(i) = 0 : Next
+  For i = 0 To 15
+    ai = CDbl(a(i))
+    acc(2 * i) = acc(2 * i) + ai * ai
+  Next
+  For i = 0 To 15
+    ai = a(i)
+    If ai <> 0 Then
+      ai = CDbl(ai)
+      For j = i + 1 To 15
+        If a(j) <> 0 Then acc(i + j) = acc(i + j) + 2 * ai * CDbl(a(j))
+      Next
+    End If
+  Next
+  xSqr = xReduce32(acc)
+End Function
+
+Function xMulSmall(a, k)
+  Dim t(15), i, s, c
+  xInit
+  c = 0
+  For i = 0 To 15
+    s = CDbl(a(i)) * k + c
+    t(i) = s - Fix(s / 65536) * 65536
+    c = Fix(s / 65536)
+  Next
+  xCarryFold t, c
+  xMulSmall = t
+End Function
+
+' subtract p once if a >= p (a < 2^256, so two calls canonicalize)
+Function xCondSubP(a)
+  Dim t(15), i, s, br
+  xInit
+  br = 0
+  For i = 0 To 15
+    s = a(i) - gXP(i) - br
+    If s < 0 Then
+      s = s + 65536
+      br = 1
+    Else
+      br = 0
+    End If
+    t(i) = s
+  Next
+  If br <> 0 Then
+    xCondSubP = a
+  Else
+    xCondSubP = t
+  End If
+End Function
+
+Function xSqrn(a, n)
+  Dim i, r
+  r = a
+  For i = 1 To n : r = xSqr(r) : Next
+  xSqrn = r
+End Function
+
+' a^(p-2) mod p with the standard 2^255-21 addition chain: 254 squarings, 10 muls
+Function xInv(z)
+  Dim z2, z8, z9, z11, z22, z50, t, t105, t2010, t4020, t5010, t10040, t200100, t25050
+  z2 = xSqr(z)
+  z8 = xSqrn(z2, 2)
+  z9 = xMul(z8, z)
+  z11 = xMul(z9, z2)
+  z22 = xSqr(z11)
+  z50 = xMul(z22, z9)
+  t = xMul(xSqrn(z50, 5), z50)
+  t105 = t
+  t = xMul(xSqrn(t, 10), t105)
+  t2010 = t
+  t = xMul(xSqrn(t, 20), t2010)
+  t4020 = t
+  t = xMul(xSqrn(t, 10), t105)
+  t5010 = t
+  t = xMul(xSqrn(t, 50), t5010)
+  t10040 = t
+  t = xMul(xSqrn(t, 100), t10040)
+  t200100 = t
+  t = xMul(xSqrn(t, 50), t5010)
+  t25050 = t
+  xInv = xMul(xSqrn(t25050, 5), z11)
+End Function
+
+Sub xCswap(sel, a, b)
+  Dim i, m, t
+  m = -sel
+  For i = 0 To 15
+    t = (a(i) Xor b(i)) And m
+    a(i) = a(i) Xor t
+    b(i) = b(i) Xor t
+  Next
+End Sub
+
+' RFC 7748 decodeScalar25519
+Function xClamp(kb)
+  Dim k0, k31
+  k0 = AscB(MidB(kb, 1, 1)) And 248
+  k31 = (AscB(MidB(kb, 32, 1)) And 127) Or 64
+  xClamp = ChrB(k0) & MidB(kb, 2, 30) & ChrB(k31)
+End Function
+
+' Montgomery ladder; returns Array(X, Z) in projective coordinates.
+Function xLadderRaw(kb, ub)
+  Dim kk, uu, x1, x2, z2, x3, z3, swap, t, kt, bv
+  Dim A, AA, B, BB, E, C, D, DA, CB, x2n, z2n, x3n, z3n
+  xInit
+  kk = xClamp(kb)
+  uu = MidB(ub, 1, 31) & ChrB(AscB(MidB(ub, 32, 1)) And 127)
+  x1 = xFromBytes(uu)
+  x2 = xOne() : z2 = xZero()
+  x3 = xFromBytes(uu) : z3 = xOne()
+  swap = 0
+  For t = 254 To 0 Step -1
+    bv = AscB(MidB(kk, (t \ 8) + 1, 1))
+    kt = (bv \ gXPow2(t Mod 8)) And 1
+    swap = swap Xor kt
+    xCswap swap, x2, x3
+    xCswap swap, z2, z3
+    swap = kt
+    A = xAdd(x2, z2)
+    AA = xSqr(A)
+    B = xSub(x2, z2)
+    BB = xSqr(B)
+    E = xSub(AA, BB)
+    C = xAdd(x3, z3)
+    D = xSub(x3, z3)
+    DA = xMul(D, A)
+    CB = xMul(C, B)
+    x3n = xSqr(xAdd(DA, CB))
+    z3n = xMul(x1, xSqr(xSub(DA, CB)))
+    x2n = xMul(AA, BB)
+    z2n = xMul(E, xAdd(AA, xMulSmall(E, 121665)))
+    x2 = x2n : z2 = z2n
+    x3 = x3n : z3 = z3n
+  Next
+  xCswap swap, x2, x3
+  xCswap swap, z2, z3
+  xLadderRaw = Array(x2, z2)
+End Function
+
+' X25519(k, u) -> 32-byte little-endian u-coordinate
+Function crX25519(kb, ub)
+  Dim p, px, pz
+  p = xLadderRaw(kb, ub)
+  px = p(0) : pz = p(1)
+  crX25519 = xToBytes(xMul(px, xInv(pz)))
+End Function
+
+' One handshake key: server pubkey (u = X25519(k, 9)) and shared secret
+' (u = X25519(k, peer)), sharing a single batch inversion (Montgomery trick).
+Function crX25519Pair(kb, ub, pubOut)
+  Dim base, p1, p2, x1, z1, x2, z2, ti
+  xInit
+  base = ChrB(9) & crZeros(31)
+  p1 = xLadderRaw(kb, base)
+  p2 = xLadderRaw(kb, ub)
+  x1 = p1(0) : z1 = p1(1)
+  x2 = p2(0) : z2 = p2(1)
+  ti = xInv(xMul(z1, z2))
+  pubOut = xToBytes(xMul(x1, xMul(ti, z2)))
+  crX25519Pair = xToBytes(xMul(x2, xMul(ti, z1)))
+End Function

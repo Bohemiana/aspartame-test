@@ -1,0 +1,20 @@
+function wr32(x) { return String.fromCharCode((x >>> 24) & 255, (x >>> 16) & 255, (x >>> 8) & 255, x & 255); }
+function bchr(n) { return String.fromCharCode(n & 255); }
+
+function gcmSeal(key, nonce, aad, plain) {
+  var ek = hmac(key, "aspa-xor-enc"), mk = hmac(key, "aspa-xor-mac"), ks = "", i, ctr, kb, ct = "", tag;
+  for (i = 0; i < plain.length; i += 32) { ctr = nonce + wr32(i / 32); kb = hmac(ek, ctr); ks += kb; }
+  for (i = 0; i < plain.length; i++) ct += bchr(uch(plain, i) ^ uch(ks, i));
+  tag = hmac(mk, aad + nonce + ct).substr(0, 16);
+  return ct + tag;
+}
+function gcmOpen(key, nonce, aad, sealed) {
+  var ek = hmac(key, "aspa-xor-enc"), mk = hmac(key, "aspa-xor-mac"), ks = "", i, ctr, kb, ct, out = "", tag;
+  if (sealed.length < 16) return null;
+  ct = sealed.substr(0, sealed.length - 16);
+  tag = sealed.substr(sealed.length - 16);
+  if (!ctEq(hmac(mk, aad + nonce + ct).substr(0, 16), tag)) return null;
+  for (i = 0; i < ct.length; i += 32) { ctr = nonce + wr32(i / 32); kb = hmac(ek, ctr); ks += kb; }
+  for (i = 0; i < ct.length; i++) out += bchr(uch(ct, i) ^ uch(ks, i));
+  return out;
+}

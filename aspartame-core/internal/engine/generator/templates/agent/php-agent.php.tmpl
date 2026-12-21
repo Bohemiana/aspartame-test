@@ -1,0 +1,823 @@
+<?php
+/*
+ * Aspartame Agent Protocol v2 (AAP/2) -- PHP backend.
+ *
+ * PHP has no cross-request memory, so a socket cannot simply be parked in a
+ * static between two HTTP calls.  This template therefore splits into two
+ * cooperating pieces:
+ *
+ *   1. this front end (per HTTP request) -- verifies the HMAC, decrypts, and
+ *      forwards the frame to a local relay over a short-lived loopback socket;
+ *   2. a detached relay daemon (long-lived) -- owns every real socket in
+ *      memory and multiplexes them in a single stream_select loop.
+ *
+ * Only the relay can hold a TCP connection open across requests, which is what
+ * makes an interactive, request-coupled protocol (SSH, MySQL, RDP) work over a
+ * transport that has no notion of a connection.
+ *
+ * Framing, inside the AES-128-CBC + HMAC-SHA256 envelope:
+ *   request : [1B op][4B cid big-endian][body...]
+ *   response: [1B op][4B cid big-endian][1B status][body...]
+ *   status  : 0=ok 1=eof 2=timeout 3=error
+ *
+ * Packet economy: opcode 'X' fuses "write these bytes" and "read whatever the
+ * peer sends back" into one HTTP request, halving the round trips a
+ * request/response protocol needs compared to a separate SEND then RECV.
+ */
+
+// 统一落盘布局：<temp>/<随机词>/.<随机词>（状态）+ .<随机词>-lock（启动锁）。
+// Windows 的 flock 是强制锁，状态文件不能兼作锁，否则 relay 写状态会被锁住。
+// 同一份上传文件既是 Web 前端，也是常驻 relay（CLI 模式直接进入文件末尾的 relay 段）。
+define('AAP_BUILD', '{{AGENT_BUILD}}');
+define('AAP_STATE_NAME', '.{{AGENT_STATE_WORD}}');
+
+if (PHP_SAPI !== 'cli') {
+
+$aes = base64_decode('{{AES_KEY_B64}}');
+$hk  = base64_decode('{{HMAC_KEY}}');
+if ($aes === false || $hk === false) { http_response_code(500); exit; }
+
+// PHP < 5.6 没有 hash_equals()。目标机常见 Ubuntu 14.04 + PHP 5.5，
+// 直接调用会 Fatal error 500，表现为 agent 上传成功但握手一直失败。
+if (!function_exists('hash_equals')) {
+    function hash_equals($known, $user) {
+        $known = (string) $known;
+        $user  = (string) $user;
+        if (strlen($known) !== strlen($user)) return false;
+        $r = 0;
+        $n = strlen($known);
+        for ($i = 0; $i < $n; $i++) {
+            $r |= ord($known[$i]) ^ ord($user[$i]);
+        }
+        return $r === 0;
+    }
+}
+
+$raw = file_get_contents('php://input');
+if ($raw === false || strlen($raw) < 32) { http_response_code(400); exit; }
+// fast envelope：nonce(16) || AES-128-CTR(plain) || tag(16)。
+$nonce = substr($raw, 0, 16);
+$tag = substr($raw, -16);
+$enc = substr($raw, 16, -16);
+$plain = openssl_decrypt($enc, 'aes-128-ctr', $aes, OPENSSL_RAW_DATA, $nonce);
+if ($plain === false || !hash_equals(substr(hash_hmac('sha256', $plain, $hk, true), 0, 16), $tag)) {
+    http_response_code(400);
+    exit;
+}
+if (strlen($plain) < 5) { http_response_code(400); exit; }
+
+$op   = $plain[0];
+$cid  = unpack('N', substr($plain, 1, 4))[1];
+$body = substr($plain, 5);
+
+/* ---------------------------------------------------------------- helpers */
+
+/** 统一状态目录：<temp>/<随机词>；temp 不可写时退回 agent 同目录。 */
+function aap_root() {
+    static $cached = null;
+    if ($cached !== null) return $cached;
+    $r = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . '{{AGENT_DIR_WORD}}';
+    if (!is_dir($r)) @mkdir($r, 0700, true);
+    // 某些主机 /tmp 开了 open_basedir 或不可写；退回到 agent 所在目录。
+    if (!is_dir($r)) {
+        $r = rtrim(dirname(__FILE__), '/\\') . DIRECTORY_SEPARATOR . '{{AGENT_DIR_WORD}}';
+        if (!is_dir($r)) @mkdir($r, 0700, true);
+    }
+    $cached = $r;
+    return $r;
+}
+
+function aap_reply($op, $cid, $status, $rbody) {
+    global $aes, $hk;
+    $resp = $op . pack('N', $cid) . chr($status) . $rbody;
+    $ni = openssl_random_pseudo_bytes(16);
+    $enc2 = openssl_encrypt($resp, 'aes-128-ctr', $aes, OPENSSL_RAW_DATA, $ni);
+    $tg2 = substr(hash_hmac('sha256', $resp, $hk, true), 0, 16);
+    header('Content-Type: application/octet-stream');
+    echo $ni . $enc2 . $tg2;
+    exit;
+}
+
+function aap_state_file() { return aap_root() . DIRECTORY_SEPARATOR . AAP_STATE_NAME; }
+function aap_lock_file()  { return aap_root() . DIRECTORY_SEPARATOR . AAP_STATE_NAME . '-lock'; }
+function aap_state_read() {
+    $raw = @file_get_contents(aap_state_file());
+    if ($raw === false || $raw === '') return array();
+    $j = json_decode($raw, true);
+    return is_array($j) ? $j : array();
+}
+function aap_state_write($arr) {
+    $f = aap_state_file();
+    $ok = @file_put_contents($f, json_encode($arr)) !== false;
+    if (DIRECTORY_SEPARATOR !== '\\') @chmod($f, 0600);
+    return $ok;
+}
+$GLOBALS['aap_err'] = '';
+
+function aap_pid_alive($pid) {
+    if ($pid <= 0) return false;
+    if (function_exists('posix_kill') && @posix_kill($pid, 0)) return true;
+    return is_dir('/proc/' . $pid);
+}
+
+function aap_php() {
+    $candidates = array();
+    if (defined('PHP_BINARY') && PHP_BINARY) $candidates[] = PHP_BINARY;
+    if (defined('PHP_BINDIR') && PHP_BINDIR) {
+        $bin = rtrim(PHP_BINDIR, '/\\');
+        $candidates[] = $bin . DIRECTORY_SEPARATOR . 'php';
+        // Debian/Ubuntu 常见 /usr/bin/php8.2 这种带版本号的 CLI。
+        if (function_exists('glob')) {
+            foreach ((array) @glob($bin . DIRECTORY_SEPARATOR . 'php[0-9]*') as $g) $candidates[] = $g;
+        }
+    }
+    $candidates[] = '/usr/bin/php';
+    $candidates[] = '/usr/local/bin/php';
+    foreach ($candidates as $php) {
+        if (!$php || !@is_executable($php)) continue;
+        $base = strtolower(basename($php));
+        // PHP_BINARY 在 FPM 下通常是 php-fpm，不能直接执行 PHP 脚本。
+        if (strpos($base, 'php-fpm') !== false || strpos($base, 'php-cgi') !== false) continue;
+        return $php;
+    }
+    return 'php';
+}
+
+/** 判断函数是否可用（function_exists 已能反映 disable_functions）。 */
+function aap_disabled($name) {
+    static $disabled = null;
+    if ($disabled === null) {
+        $disabled = array();
+        foreach (explode(',', (string) ini_get('disable_functions')) as $f) {
+            $f = strtolower(trim($f));
+            if ($f !== '') $disabled[$f] = true;
+        }
+    }
+    return !function_exists($name) || isset($disabled[strtolower($name)]);
+}
+
+/**
+ * 启动长期运行的 relay。proc_open 被禁用时依次尝试 popen / exec /
+ * shell_exec / system；这些函数只用来拉起子进程，不承载任何用户数据。
+ * 命令末尾带 &，确保 proc_close/pclose 不会被 relay 主循环卡住。
+ */
+function aap_spawn($cmd) {
+    // PHP_OS_FAMILY 是 7.2+ 才有的常量；老版本（如 7.0）下用 PHP_OS 判断。
+    $isWin = (stripos(defined('PHP_OS_FAMILY') ? PHP_OS_FAMILY : PHP_OS, 'WIN') === 0);
+    $root = aap_root();
+    $null = $isWin ? 'NUL' : '/dev/null';
+    // 默认不产生日志文件；AAP_DEBUG=1 时写 .<word>-debug（统一后缀规则）。
+    $log = getenv('AAP_DEBUG') ? ($root . DIRECTORY_SEPARATOR . AAP_STATE_NAME . '-debug') : $null;
+    $line = $isWin
+        ? ('start /B ' . $cmd . ' >>' . escapeshellarg($log) . ' 2>&1')
+        : ($cmd . ' >>' . escapeshellarg($log) . ' 2>&1 &');
+    if (!aap_disabled('proc_open')) {
+        $desc = array(0 => array('file', $null, 'r'),
+                      1 => array('file', $log, 'a'),
+                      2 => array('file', $log, 'a'));
+        $p = @proc_open($line, $desc, $pipes, $root);
+        if (is_resource($p)) { @proc_close($p); return true; }
+    }
+    if (!$isWin && !aap_disabled('popen')) {
+        $h = @popen($line, 'r');
+        if (is_resource($h)) { @pclose($h); return true; }
+    }
+    $launchers = $isWin ? array('exec', 'shell_exec') : array('exec', 'shell_exec', 'system');
+    foreach ($launchers as $fn) {
+        if (!aap_disabled($fn)) { @$fn($line); return true; }
+    }
+    if ($isWin && !aap_disabled('popen')) {
+        $h = @popen($line, 'r');
+        if (is_resource($h)) { @pclose($h); return true; }
+    }
+    return false;
+}
+
+function aap_spawn_error() {
+    $disabled = trim((string) ini_get('disable_functions'));
+    $why = 'php=' . aap_php();
+    if ($disabled !== '') $why .= '; disable_functions=' . $disabled;
+    if (!empty($GLOBALS['aap_err'])) $why .= '; ' . $GLOBALS['aap_err'];
+    $st = aap_state_read();
+    if (!empty($st['err'])) $why .= '; relay=' . $st['err'];
+    return 'relay unavailable: cannot start worker (' . $why . ')';
+}
+
+/** relay 状态里的错误（base64url，无空格，可安全塞进 H banner 的一个 token）。 */
+function aap_relay_diag() {
+    $parts = array();
+    if (!empty($GLOBALS['aap_err'])) $parts[] = 'error: ' . $GLOBALS['aap_err'];
+    $st = aap_state_read();
+    if (!empty($st['err'])) $parts[] = $st['err'];
+    if (!$parts) return '';
+    $out = substr(implode(' | ', $parts), -600);
+    $out = preg_replace('/[^\x20-\x7e]+/', ' ', $out);
+    return rtrim(strtr(base64_encode($out), '+/', '-_'), '=');
+}
+
+/**
+ * 极少数主机把 proc_open/popen/exec/shell_exec 全禁了，但保留 pcntl。
+ * fork 后 pcntl_exec 直接被 PHP CLI 替换，不经过 shell；这是最后一条启动路径。
+ */
+function aap_pcntl_spawn($script, $root) {
+    if (aap_disabled('pcntl_fork') || aap_disabled('pcntl_exec')) return false;
+    $php = aap_php();
+    if (!$php || !@is_executable($php)) return false;
+    $pid = @pcntl_fork();
+    if ($pid === 0) {
+        @pcntl_exec($php, array($script, $root));
+        exit(1);
+    }
+    return $pid > 0;
+}
+
+/** Probe whether the relay is accepting connections on a port. */
+function aap_probe($port) {
+    $c = @stream_socket_client("tcp://127.0.0.1:$port", $e, $s, 1);
+    if (!$c) return false;
+    fclose($c);
+    return true;
+}
+
+/**
+ * Extract the embedded relay source and write it out as a standalone script.
+ * The marker is the single source of truth, so the front end and the daemon
+ * can never drift apart.
+ */
+function aap_kill_pid($pid) {
+    if ($pid <= 0) return;
+    if (DIRECTORY_SEPARATOR === '\\') {
+        if (!aap_disabled('exec')) @exec('taskkill /F /PID ' . $pid . ' 2>NUL');
+    } elseif (!aap_disabled('posix_kill')) @posix_kill($pid, 15);
+    elseif (!aap_disabled('exec')) @exec('kill ' . $pid . ' 2>/dev/null');
+    for ($i = 0; $i < 20; $i++) {
+        if (!aap_pid_alive($pid)) return;
+        usleep(50000);
+    }
+}
+
+/** 停掉当前 relay（状态文件保留 build，端口/pid 清空）。 */
+function aap_stop_relay() {
+    $st = aap_state_read();
+    aap_kill_pid((int) (isset($st['pid']) ? $st['pid'] : 0));
+    aap_state_write(array('v' => 1, 'build' => AAP_BUILD));
+}
+
+/**
+ * Start the relay if it is not already listening.
+ *
+ * 独立的 .<word>-lock 负责串行化启动，避免并发请求拉起多个 relay。
+ */
+function aap_ensure_relay($verify = false) {
+    $sf = aap_state_file();
+    $st = aap_state_read();
+    if ($verify) {
+        // 上传了新 agent（BUILD 不一致）：停旧 relay 后重启。
+        if (!isset($st['build']) || $st['build'] !== AAP_BUILD) {
+            aap_stop_relay();
+            $st = aap_state_read();
+        }
+    }
+    $port = (int) (isset($st['port']) ? $st['port'] : 0);
+    // 快路径：普通命令不额外 probe；H 握手才确认端口真的活着。
+    if ($port > 0 && (!$verify || aap_probe($port))) return $port;
+
+    $lf = aap_lock_file();
+    $fh = @fopen($lf, 'c');
+    if (!$fh) { $GLOBALS['aap_err'] = 'state dir not writable: ' . $lf; return 0; }
+    if (DIRECTORY_SEPARATOR !== '\\') @chmod($lf, 0600);
+    if (!flock($fh, LOCK_EX | LOCK_NB)) {
+        fclose($fh);
+        // 另一个请求正在启动 relay：等它发布端口（最多 6s）。
+        for ($i = 0; $i < 60; $i++) {
+            usleep(100000);
+            $st = aap_state_read();
+            if (!empty($st['err'])) { $GLOBALS['aap_err'] = $st['err']; return 0; }
+            $port = (int) (isset($st['port']) ? $st['port'] : 0);
+            if ($port > 0 && (!isset($st['build']) || $st['build'] === AAP_BUILD) && aap_probe($port)) return $port;
+        }
+        return 0;
+    }
+    try {
+        $st = aap_state_read();
+        $port = (int) (isset($st['port']) ? $st['port'] : 0);
+        if ($port > 0 && aap_probe($port) && isset($st['build']) && $st['build'] === AAP_BUILD) return $port;
+        aap_kill_pid((int) (isset($st['pid']) ? $st['pid'] : 0));
+        aap_state_write(array('v' => 1, 'build' => AAP_BUILD));
+        // 同一份上传文件直接以 CLI 模式启动 relay，不再落 relay.php。
+        $cmd = escapeshellarg(aap_php()) . ' ' . escapeshellarg(__FILE__) . ' ' . escapeshellarg(aap_root());
+        if (!aap_spawn($cmd) && !aap_pcntl_spawn(__FILE__, aap_root())) {
+            if ($GLOBALS['aap_err'] === '') $GLOBALS['aap_err'] = 'no usable spawn function (proc_open/popen/exec/shell_exec/system/pcntl)';
+            aap_state_write(array('v' => 1, 'build' => AAP_BUILD, 'err' => $GLOBALS['aap_err']));
+            return 0;
+        }
+        for ($i = 0; $i < 50; $i++) {
+            usleep(100000);
+            $st = aap_state_read();
+            if (!empty($st['err'])) { $GLOBALS['aap_err'] = $st['err']; return 0; }
+            $port = (int) (isset($st['port']) ? $st['port'] : 0);
+            if ($port > 0 && aap_probe($port)) return $port;
+        }
+        $GLOBALS['aap_err'] = 'relay did not publish port (php CLI missing or exited)';
+        aap_state_write(array('v' => 1, 'build' => AAP_BUILD, 'err' => $GLOBALS['aap_err']));
+        return 0;
+    } finally {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+/**
+ * Forward one frame to the relay and read its reply.
+ * Returns [status, body], or null when the relay could not be reached.
+ */
+function aap_forward($port, $frame) {
+    $c = @stream_socket_client("tcp://127.0.0.1:$port", $e, $s, 3);
+    if (!$c) return null;
+    stream_set_timeout($c, 90);
+    $payload = pack('N', strlen($frame)) . $frame;
+    $off = 0; $len = strlen($payload); $deadline = microtime(true) + 5.0;
+    while ($off < $len) {
+        $n = @fwrite($c, substr($payload, $off));
+        if ($n === false) { fclose($c); return null; }
+        if ($n > 0) { $off += $n; continue; }
+        if (feof($c) || microtime(true) >= $deadline) { fclose($c); return null; }
+        usleep(1000);
+    }
+    $rh = '';
+    while (strlen($rh) < 4) {
+        $chunk = fread($c, 4 - strlen($rh));
+        if ($chunk === false || $chunk === '') break;
+        $rh .= $chunk;
+    }
+    if (strlen($rh) < 4) { fclose($c); return null; }
+    $n = unpack('N', $rh)[1];
+    $buf = '';
+    while (strlen($buf) < $n) {
+        $chunk = fread($c, min(65536, $n - strlen($buf)));
+        if ($chunk === false || $chunk === '') break;
+        $buf .= $chunk;
+    }
+    fclose($c);
+    if (strlen($buf) < $n) return null;
+    return array(ord($buf[0]), substr($buf, 1));
+}
+
+/* -------------------------------------------------------------- dispatch */
+
+// 'H' is answered without the relay so the client can report capabilities
+// even on a host where the daemon cannot be started.
+if ($op === 'H') {
+    $port = aap_ensure_relay(true);
+    $banner = 'AAP/2 stateful=' . ($port > 0 ? 1 : 0) . ' maxch=64 impl=php';
+    if ($port <= 0) {
+        $diag = aap_relay_diag();
+        if ($diag !== '') $banner .= ' err=' . $diag;
+    }
+    aap_reply('H', 0, 0, $banner);
+}
+
+$port = aap_ensure_relay();
+if ($port <= 0) {
+    aap_reply($op, $cid, 3, aap_spawn_error());
+}
+
+$r = aap_forward($port, $op . pack('N', $cid) . $body);
+if ($r === null) {
+    // 快路径信任状态文件，不每次 probe。真正连不上时才 probe/重启一次。
+    $port = aap_ensure_relay(true);
+    if ($port > 0) $r = aap_forward($port, $op . pack('N', $cid) . $body);
+}
+if ($r === null) aap_reply($op, $cid, 3, 'relay unreachable');
+list($status, $rbody) = $r;
+
+// 'O' answers with the freshly allocated cid in the cid slot, so lift it out
+// of the body the relay returned.
+if ($op === 'O' && $status === 0) {
+    $newCid = (int) $rbody;
+    aap_reply('O', $newCid, 0, '');
+}
+aap_reply($op, $cid, $status, $rbody);
+
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * Detached relay daemon (CLI mode).  The same uploaded file is both the web
+ * front end and the relay: PHP_SAPI === 'cli' skips the front-end block above
+ * and runs this section directly (php agent.php <state-dir>).  Only a
+ * long-lived process can hold a TCP socket open across HTTP requests.
+ *
+ * Protocol on the loopback socket (front end <-> relay):
+ *   request : [4B frameLen][1B op][4B cid][body]
+ *   response: [4B bodyLen][1B status][body]
+ *
+ * The daemon is single threaded and event driven: one stream_select over the
+ * listener plus every live channel socket.  That keeps memory flat and avoids
+ * a thread per channel while still supporting many concurrent flows.
+ * ---------------------------------------------------------------------------
+ */
+
+if (PHP_SAPI !== 'cli') exit; // web 模式不应到达 relay 段
+@umask(0077);
+error_reporting(0);
+
+$root = isset($argv[1]) ? $argv[1] : '';
+if ($root === '') exit(1);
+if (!is_dir($root)) @mkdir($root, 0700, true);
+$stateFile = $root . DIRECTORY_SEPARATOR . AAP_STATE_NAME;
+
+$CH = array();      // cid => ['sock' => resource, 'in' => string, 'eof' => bool]
+// 进行中的非阻塞 connect：OPEN 挂在这里由主循环 select 驱动，连不通的目标
+// 只会拖慢它自己那一个请求，不再把整个 relay 冻住 5s。
+// ['sock' => resource, 'conn' => 前端连接, 'target' => string, 'init' => string, 'deadline' => float]
+$PENDING = array();
+$SEQ = (int) (round(microtime(true) * 1000) & 0x3fffffff);
+
+function aap_next_id() {
+    global $SEQ;
+    return (++$SEQ) & 0x7fffffff;
+}
+
+function aap_close_ch(&$CH, $cid) {
+    if (!isset($CH[$cid])) return;
+    if (is_resource($CH[$cid]['sock'])) @fclose($CH[$cid]['sock']);
+    unset($CH[$cid]);
+}
+
+/**
+ * 把整段数据写完。通道 socket 是非阻塞的，PHP 7 下刚连上的 socket
+ * 第一次 fwrite 可能返回 0（不是错误）；旧代码忽略返回值，导致请求
+ * 根本没发出去、随即被对端 EOF。这里等到可写/超时为止。
+ */
+function aap_write($cid, $data) {
+    global $CH;
+    if (!isset($CH[$cid]) || !is_resource($CH[$cid]['sock'])) return false;
+    $len = strlen($data);
+    if ($len === 0) return true;
+    $sock = $CH[$cid]['sock'];
+    $off = 0;
+    $deadline = microtime(true) + 5.0;
+    while ($off < $len) {
+        $n = @fwrite($sock, substr($data, $off));
+        if ($n === false) return false;
+        if ($n > 0) { $off += $n; continue; }
+        if (feof($sock)) return false;
+        $r = array(); $w = array($sock); $e = array();
+        @stream_select($r, $w, $e, 0, 100000);
+        if (microtime(true) >= $deadline) return false;
+    }
+    return true;
+}
+
+/** Bind on an ephemeral loopback port and publish it for the front end. */
+$server = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+if (!$server) {
+    @file_put_contents($stateFile, json_encode(array('v' => 1, 'build' => AAP_BUILD, 'err' => 'bind: ' . $errstr)));
+    exit(1);
+}
+$sname = stream_socket_get_name($server, false);
+$port = (int) substr($sname, strrpos($sname, ':') + 1);
+if ($port <= 0) {
+    @file_put_contents($stateFile, json_encode(array('v' => 1, 'build' => AAP_BUILD, 'err' => 'bind: invalid port')));
+    exit(1);
+}
+$GLOBALS['aap_server'] = $server; // M/X 等待时用它感知新前端请求，提前返回
+// Only publish the port once the listener is genuinely bound, otherwise the
+// front end can race us and dial a port nothing is listening on.
+if (@file_put_contents($stateFile, json_encode(array('v' => 1, 'port' => $port, 'pid' => getmypid(), 'build' => AAP_BUILD))) === false) exit(1);
+if (DIRECTORY_SEPARATOR !== '\\') @chmod($stateFile, 0600);
+
+// 自检：本机 PHP 的 stream_select 能否感知异步 connect 完成。个别构建
+// （尤其老 Windows PHP）不行，那种环境下必须退回同步连接，否则所有
+// OPEN 会一律误报超时。探测连接打到自己 listener，主循环起来后按空
+// 请求读失败收掉，无副作用。
+$aap_async_ok = false;
+$probe = @stream_socket_client('tcp://127.0.0.1:' . $port, $pe, $ps, 5,
+    STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT);
+if ($probe) {
+    $pr = array(); $pw = array($probe); $pe2 = null;
+    @stream_select($pr, $pw, $pe2, 0, 300000);
+    if (!empty($pw) && @stream_socket_get_name($probe, true) !== false) $aap_async_ok = true;
+    @fclose($probe);
+}
+
+$lastSweep = time();
+
+while (true) {
+    $read = array($server);
+    foreach ($CH as $c) {
+        if (is_resource($c['sock']) && !$c['eof']) $read[] = $c['sock'];
+    }
+    $write = array(); $e = null;
+    foreach ($PENDING as $p) {
+        if (!is_resource($p['sock'])) continue;
+        $write[] = $p['sock'];
+        // 个别平台 connect 失败只报可读（EOF）不报可写，双保险都盯上。
+        $read[] = $p['sock'];
+    }
+    $ready = @stream_select($read, $write, $e, 0, 200000);
+    if ($ready === false) { usleep(50000); $read = array(); $write = array(); }
+
+    // connect 结果先处理：本轮就绪的新通道能立刻在下面的 $read 遍历里取数据。
+    aap_pending_sweep($read, $write);
+
+    if ($ready === false) continue;
+
+    foreach ($read as $r) {
+        if ($r === $server) {
+            $c = @stream_socket_accept($server, 0, $addr);
+            if ($c) { stream_set_blocking($c, true); aap_handle_conn($c); }
+            continue;
+        }
+        $cid = null;
+        foreach ($CH as $k => $c) { if ($c['sock'] === $r) { $cid = $k; break; } }
+        if ($cid === null) continue;
+        // 不要用 stream_socket_recvfrom：部分 PHP 7.0 构建对 stream socket
+        // 直接返回 false（即使内核缓冲区里有数据），旧 relay 因此把活连接
+        // 误判成 EOF。fread + feof 在这些构建上是可靠的。
+        $chunk = @fread($r, 65536);
+        if ($chunk === false || $chunk === '') {
+            if (feof($r)) $CH[$cid]['eof'] = true;
+            continue;
+        }
+        $CH[$cid]['in'] .= $chunk;
+        // Cap the per-channel buffer: a peer that floods faster than the
+        // consumer drains must not be able to exhaust the daemon's memory.
+        if (strlen($CH[$cid]['in']) > 4194304) $CH[$cid]['eof'] = true;
+    }
+
+    // Reap channels whose peer is already gone, so a crashed client cannot
+    // leak file descriptors indefinitely.
+    if (time() - $lastSweep > 30) {
+        $lastSweep = time();
+        if (count($CH) > 96) {
+            foreach ($CH as $k => $c) if ($c['eof']) aap_close_ch($CH, $k);
+        }
+    }
+}
+
+/* ----------------------------------------------------- frame handling */
+
+/** Read exactly n bytes, or return null on EOF/timeout. */
+function aap_readn($c, $n) {
+    $buf = '';
+    while (strlen($buf) < $n) {
+        $chunk = fread($c, $n - strlen($buf));
+        if ($chunk === false || $chunk === '') {
+            if (feof($c)) return null;
+            $m = stream_get_meta_data($c);
+            if (!empty($m['timed_out'])) return null;
+            usleep(1000);
+            continue;
+        }
+        $buf .= $chunk;
+    }
+    return $buf;
+}
+
+function aap_send_reply($c, $status, $body) {
+    $payload = chr($status) . $body;
+    @fwrite($c, pack('N', strlen($payload)) . $payload);
+}
+
+/** Non-blocking read of whatever is available on one channel. */
+function aap_drain($cid) {
+    global $CH;
+    if (!isset($CH[$cid])) return;
+    $sock = $CH[$cid]['sock'];
+    if (!is_resource($sock) || $CH[$cid]['eof']) return;
+    // 同主循环：fread 在非阻塞 socket 上无数据时返回 ''，配合 feof 判断对端关闭。
+    // 一次最多读 32×64KB（2MB）：大响应下把多个 HTTP 轮询合并成一次，
+    // PHP 代理会明显快一截；单通道缓冲上限仍是 4MB。
+    $in = $CH[$cid]['in'];
+    for ($i = 0; $i < 32; $i++) {
+        $got = @fread($sock, 65536);
+        if ($got === false || $got === '') {
+            if (feof($sock)) $CH[$cid]['eof'] = true;
+            break;
+        }
+        $in .= $got;
+        if (strlen($in) > 4194304) { $CH[$cid]['eof'] = true; break; }
+    }
+    $CH[$cid]['in'] = $in;
+}
+
+/**
+ * 推进所有进行中的非阻塞 connect。
+ *
+ * select 就绪（可写即连上，个别平台失败走可读）或超过 5s 期限时完结：
+ * 成功登记通道并回 status=0，失败/超时回 status=3。全程不阻塞，
+ * 连不通的目标不会再冻结其它请求（旧 fsockopen 实现的核心坑）。
+ */
+function aap_pending_sweep($read, $write) {
+    global $PENDING;
+    for ($i = count($PENDING) - 1; $i >= 0; $i--) {
+        $p = $PENDING[$i];
+        $sock = $p['sock'];
+        if (!is_resource($sock)) { array_splice($PENDING, $i, 1); continue; }
+        $ready = in_array($sock, $write, true) || in_array($sock, $read, true);
+        if (!$ready && microtime(true) < $p['deadline']) continue;
+        array_splice($PENDING, $i, 1);
+        aap_connect_done($p, $ready);
+    }
+}
+
+/** connect 完结：能读到 peer 地址即已连上。 */
+function aap_connect_done($p, $ready) {
+    global $CH;
+    $sock = $p['sock'];
+    $peer = $ready ? @stream_socket_get_name($sock, true) : false;
+    if ($peer === false) {
+        if (is_resource($sock)) @fclose($sock);
+        if (is_resource($p['conn'])) {
+            aap_send_reply($p['conn'], 3, $ready
+                ? ('connect failed: ' . $p['target'])
+                : ('connect timed out: ' . $p['target']));
+            @fclose($p['conn']);
+        }
+        return;
+    }
+    @stream_set_blocking($sock, false);
+    $id = aap_next_id();
+    $CH[$id] = array('sock' => $sock, 'in' => '', 'eof' => false);
+    if ($p['init'] !== '') aap_write($id, $p['init']);
+    if (is_resource($p['conn'])) {
+        aap_send_reply($p['conn'], 0, (string) $id);
+        @fclose($p['conn']);
+    } else {
+        aap_close_ch($CH, $id); // 前端已放弃：不留孤儿通道
+    }
+}
+
+/**
+ * Serve one front-end request.
+ *
+ * Commands act on the shared $CH table, so a channel opened by one HTTP
+ * request is still there for the next one -- that persistence is the entire
+ * reason the relay exists.
+ */
+function aap_handle_conn($c) {
+    global $CH, $PENDING, $aap_async_ok;
+    $hdr = aap_readn($c, 4);
+    if ($hdr === null) { fclose($c); return; }
+    $len = unpack('N', $hdr)[1];
+    if ($len < 5 || $len > 33554432) { fclose($c); return; }
+    $frame = aap_readn($c, $len);
+    if ($frame === null) { fclose($c); return; }
+
+    $op = $frame[0];
+    $cid = unpack('N', substr($frame, 1, 4))[1];
+    $body = substr($frame, 5);
+
+    if ($op === 'O') {
+        $z = strpos($body, "\0");
+        if ($z === false) { aap_send_reply($c, 3, 'bad target'); fclose($c); return; }
+        $target = substr($body, 0, $z);
+        $init = substr($body, $z + 1);
+        $cp = strrpos($target, ':');
+        if ($cp === false) { aap_send_reply($c, 3, 'bad target'); fclose($c); return; }
+        $host = substr($target, 0, $cp);
+        $port = (int) substr($target, $cp + 1);
+        if (count($CH) + count($PENDING) >= 64) { aap_send_reply($c, 3, 'channel cap'); fclose($c); return; }
+        $errno = 0; $errstr = '';
+        if ($aap_async_ok) {
+            // 非阻塞 connect：结果由主循环 aap_pending_sweep 统一完结。
+            $sock = @stream_socket_client('tcp://' . $target, $errno, $errstr, 5,
+                STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT);
+            if ($sock !== false) {
+                @stream_set_blocking($sock, false);
+                $PENDING[] = array('sock' => $sock, 'conn' => $c, 'target' => $target,
+                    'init' => $init, 'deadline' => microtime(true) + 5.0);
+                // NOTE: this daemon's reply framing is [4B len][status][body] with
+                // no echoed cid, so the id must travel in the body (sent by
+                // aap_connect_done once the connect completes).
+                return; // 回复延后到 connect 完结，$c 交 sweep 关闭
+            }
+            // 异步建连立即失败（地址/解析类错误）：落到同步路径取完整错误信息。
+        }
+        // 同步兜底（启动自检未通过 / 异步立即失败）：与原实现一致，可能阻塞 ≤5s。
+        $sock = @fsockopen($host, $port, $errno, $errstr, 5);
+        if (!$sock) { aap_send_reply($c, 3, "connect failed: $errstr ($errno)"); fclose($c); return; }
+        stream_set_blocking($sock, false);
+        $id = aap_next_id();
+        $CH[$id] = array('sock' => $sock, 'in' => '', 'eof' => false);
+        if ($init !== '') aap_write($id, $init);
+        aap_send_reply($c, 0, (string) $id);
+
+    } elseif ($op === 'X' || $op === 'R') {
+        // 'X' body = [2B pollMs][payload];  'R' body = [2B pollMs]
+        $poll = 500; $payload = '';
+        if ($op === 'X') {
+            if (strlen($body) >= 2) { $poll = (ord($body[0]) << 8) | ord($body[1]); $payload = substr($body, 2); }
+            else $payload = $body;
+        } elseif (strlen($body) >= 2) {
+            $poll = (ord($body[0]) << 8) | ord($body[1]);
+        }
+        if (!isset($CH[$cid])) { aap_send_reply($c, $op === 'R' ? 1 : 3, 'no channel'); fclose($c); return; }
+        if ($payload !== '' && !aap_write($cid, $payload)) {
+            aap_send_reply($c, 3, 'write failed'); fclose($c); return;
+        }
+        if ($op === 'X' && $poll === 0xffff) {
+            // Write-only: a concurrent poll owns this channel's buffer, so
+            // draining here would race it and reorder the stream. Note a 0
+            // poll cannot express this -- it still drains what is waiting.
+            aap_send_reply($c, 2, '');
+            return;
+        }
+        $deadline = microtime(true) + ($poll / 1000);
+        $status = 2; $out = '';
+        while (true) {
+            aap_drain($cid);
+            if (strlen($CH[$cid]['in']) > 0) { $out = $CH[$cid]['in']; $CH[$cid]['in'] = ''; $status = 0; break; }
+            if ($CH[$cid]['eof'] || !is_resource($CH[$cid]['sock'])) { $status = 1; break; }
+            $left = $deadline - microtime(true);
+            if ($left <= 0) break;
+            // 用 select 等数据，而不是固定 usleep(20ms)：数据一到立刻醒来，
+            // 避免每个小包平白多 20ms 延迟。listener 也放进 select：有新 S
+            // 请求排队时提前返回空 poll，让主循环马上处理写请求（长轮询不挡打字）。
+            $rr = array($CH[$cid]['sock']);
+            if (isset($GLOBALS['aap_server'])) $rr[] = $GLOBALS['aap_server'];
+            $ww = array(); $ee = array();
+            // 有进行中的 connect 时盯住它们：一有结果就提前返回，让主循环完结。
+            foreach ($PENDING as $pp) { if (is_resource($pp['sock'])) $ww[] = $pp['sock']; }
+            @stream_select($rr, $ww, $ee, 0, (int) max(1000, min(50000, $left * 1000000)));
+            $listenReady = isset($GLOBALS['aap_server']) && in_array($GLOBALS['aap_server'], $rr, true);
+            $chanReady = in_array($CH[$cid]['sock'], $rr, true);
+            if (!empty($ww) && !$chanReady) break;
+            if ($listenReady && !$chanReady) break;
+        }
+        if ($status === 1) aap_close_ch($CH, $cid);
+        aap_send_reply($c, $status, $out);
+
+    } elseif ($op === 'S') {
+        if (!isset($CH[$cid])) { aap_send_reply($c, 3, 'no channel'); fclose($c); return; }
+        if (!aap_write($cid, $body)) { aap_send_reply($c, 3, 'write failed'); fclose($c); return; }
+        aap_send_reply($c, 0, '');
+
+    } elseif ($op === 'M') {
+        $n = strlen($body) >= 2 ? ((ord($body[0]) << 8) | ord($body[1])) : 0;
+        $p = 2; $cids = array();
+        for ($i = 0; $i < $n && $p + 4 <= strlen($body); $i++) {
+            $cids[] = unpack('N', substr($body, $p, 4))[1];
+            $p += 4;
+        }
+        $poll = ($p + 2 <= strlen($body)) ? ((ord($body[$p]) << 8) | ord($body[$p + 1])) : 500;
+        $deadline = microtime(true) + ($poll / 1000);
+        $out = ''; $found = 0;
+        while (true) {
+            foreach ($cids as $id) {
+                if (!isset($CH[$id])) continue;
+                aap_drain($id);
+                if (strlen($CH[$id]['in']) === 0 && !$CH[$id]['eof']) continue;
+                $d = $CH[$id]['in']; $CH[$id]['in'] = '';
+                $eof = $CH[$id]['eof'] ? 1 : 0;
+                if ($eof) aap_close_ch($CH, $id);
+                $out .= pack('N', $id) . chr($eof) . pack('N', strlen($d)) . $d;
+                $found++;
+                // 单次 M 回复上限 8MB：多通道同时有大响应时，剩余数据留到
+                // 下一轮，避免 Go 客户端 32MB 读上限被截断。
+                if (strlen($out) >= 8388608) break;
+            }
+            // One reply carries every channel that became ready, so returning
+            // as soon as any does is what collapses N polls into 1.
+            if ($found > 0) break;
+            $left = $deadline - microtime(true);
+            if ($left <= 0) break;
+            // select 等到任意一路可读（对端关闭也算可读），比固定 20ms
+            // 轮询更快且更省 CPU。listener 也在 select 里：有新的写请求排队
+            // 就提前返回（空 poll），避免长轮询把 S 请求挡在 accept 队列里。
+            $rr = array();
+            if (isset($GLOBALS['aap_server'])) $rr[] = $GLOBALS['aap_server'];
+            foreach ($cids as $id) {
+                if (isset($CH[$id]) && is_resource($CH[$id]['sock']) && !$CH[$id]['eof']) {
+                    $rr[] = $CH[$id]['sock'];
+                }
+            }
+            if (count($rr) <= (isset($GLOBALS['aap_server']) ? 1 : 0)) break;
+            $ww = array(); $ee = array();
+            // 有进行中的 connect 时盯住它们：一有结果就提前返回，让主循环完结，
+            // 否则空闲期新连接可能被长轮询窗口拖住最多 1s。
+            foreach ($PENDING as $pp) { if (is_resource($pp['sock'])) $ww[] = $pp['sock']; }
+            @stream_select($rr, $ww, $ee, 0, (int) max(1000, min(250000, $left * 1000000)));
+            $listenReady = isset($GLOBALS['aap_server']) && in_array($GLOBALS['aap_server'], $rr, true);
+            $chanReady = false;
+            foreach ($rr as $sock) {
+                if (!isset($GLOBALS['aap_server']) || $sock !== $GLOBALS['aap_server']) { $chanReady = true; break; }
+            }
+            if (!empty($ww) && !$chanReady) break;
+            if ($listenReady && !$chanReady) break;
+        }
+        aap_send_reply($c, 0, pack('n', $found) . $out);
+
+    } elseif ($op === 'C') {
+        aap_close_ch($CH, $cid);
+        aap_send_reply($c, 0, '');
+
+    } else {
+        aap_send_reply($c, 3, 'unknown opcode');
+    }
+    fclose($c);
+}
+
+

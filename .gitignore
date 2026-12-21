@@ -1,0 +1,53 @@
+# IDE 配置
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# 编译输出
+target/
+out/
+build/
+/aspartame-core/*.exe
+/aspartame-desktop/*.exe
+
+# 数据库文件（-wal/-shm 是 SQLite 运行时文件，不能入库）
+*.db
+*.db-shm
+*.db-wal
+database.db
+
+# 日志文件
+*.log
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# Claude Code 配置
+.claude/
+
+# 敏感配置
+*.local
+
+# —— 新工程（aspartame-core / aspartame-desktop / aspartame-ui）——
+# 前端依赖与构建产物
+aspartame-ui/node_modules/
+aspartame-ui/dist/
+# 发布产物（build-windows/linux/macos 的输出，仅仓库根的 dist/）
+/dist/
+# core 的内嵌 UI 目录必须整份提交（index.html + assets + icons）：
+# 只提交 index.html 会导致换电脑 pull 后引用的 JS/CSS 404，页面卡在启动画面。
+# aspartame-ui/dist/ 仍然不入库，它是前端构建的中间产物。
+
+# 桌面版开发运行时释放到数据目录的Potato 工具缓存（内置源 = potato/assets）
+/aspartame-desktop/tools/
+
+# 本地工具配置（不公开）
+.perch/
+.qoder/
+.vscode/
+
+# 桌面版运行缓存与下载目录
+/aspartame-desktop/cache/
+/aspartame-desktop/downloads/
